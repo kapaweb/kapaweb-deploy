@@ -111,16 +111,13 @@ export function connectTarget(host, port, pinnedIp) {
       const https = u.protocol === 'https:';
       const connectHost = u.hostname;
       const connectPort = Number(u.port) || (https ? 443 : 80);
-      return { https, connectHost, connectPort, hostHeader: u.host, servername: undefined, uploadHost: connectHost, uploadPort: connectPort };
+      return { https, connectHost, connectPort, hostHeader: u.host, servername: undefined };
     }
     if (host === '127.0.0.1') {
-      return { https: false, connectHost: '127.0.0.1', connectPort: port, hostHeader: `127.0.0.1:${port}`, servername: undefined, uploadHost: '127.0.0.1', uploadPort: port };
+      return { https: false, connectHost: '127.0.0.1', connectPort: port, hostHeader: `127.0.0.1:${port}`, servername: undefined };
     }
   }
-  // uploadHost/uploadPort are for the multipart fetch() path only: fetch() has no way to set TLS SNI apart from the
-  // URL's own host, so connecting it to the pinned IP would make the real certificate (issued for the domain) look
-  // invalid. Uploads go through the hostname instead, exactly as before pinning existed (see the note in request()).
-  return { https: true, connectHost: pinnedIp, connectPort: port, hostHeader: `${host}:${port}`, servername: host, uploadHost: host, uploadPort: port };
+  return { https: true, connectHost: pinnedIp, connectPort: port, hostHeader: `${host}:${port}`, servername: host };
 }
 
 /**
@@ -353,16 +350,15 @@ export class DaClient {
    */
   async request(method, path, opts = {}) {
     this.#guard();
-    const headers = this.#baseHeaders();
-
-    // Uploads (multipart) are not yet pinned: they only happen once a login key already exists (never the account
-    // password), and building a multipart body by hand invites subtle corruption; kept on plain fetch() for now.
-    // (Big files do not come through here at all: uploadFile() below streams them, pinned, with a length that is checked.)
-    if (opts.multipart) return this.#requestMultipart(method, path, opts, headers);
-
     let body;
     const extra = {};
-    if (opts.json !== undefined) {
+    if (opts.multipart) {
+      // Serialised here (Response picks the boundary) so that an upload takes the same pinned connection as every other
+      // request. (Big files do not come through here at all: uploadFile() below streams them.)
+      const wire = new Response(opts.multipart);
+      body = Buffer.from(await wire.arrayBuffer());
+      extra['Content-Type'] = wire.headers.get('content-type');
+    } else if (opts.json !== undefined) {
       extra['Content-Type'] = 'application/json';
       body = Buffer.from(JSON.stringify(opts.json), 'utf8');
     } else if (opts.form) {
@@ -496,86 +492,6 @@ export class DaClient {
       throw this.#networkError(sendError, path, req);
     }
     return this.#interpret(res, chunks, {}, path);
-  }
-
-  /** The one request kind still made with fetch(): see the note in request(). Same return shape and error mapping. */
-  async #requestMultipart(method, path, opts, headers) {
-    const t = this.target;
-    const base = `${t.https ? 'https' : 'http'}://${t.uploadHost}:${t.uploadPort}`;
-    let res;
-    try {
-      res = await fetch(base + path, {
-        method,
-        headers: { ...headers, Host: t.hostHeader },
-        body: opts.multipart,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(opts.timeoutMs || this.timeoutMs),
-      });
-    } catch (err) {
-      const code = err?.cause?.code || err?.code || '';
-      if (err?.name === 'TimeoutError') throw new UserError(`The hosting panel did not answer in time (${path.split('?')[0]}). Try again in a moment.`);
-      if (/CERT|SELF_SIGNED|UNABLE_TO_VERIFY/i.test(String(code))) {
-        throw new UserError('The hosting panel presented a certificate that could not be verified, so the connection was refused for safety. Check the panel address.');
-      }
-      this.networkFailed = true;
-      throw new UserError(`Could not reach the hosting panel (${code || err?.message || 'network error'}). Check the internet connection.`);
-    }
-    const ctype = res.headers.get('content-type') || '';
-    if (res.status === 401) {
-      this.authFailed = true;
-      throw new DaError(401, 'UNAUTHORIZED', 'The panel refused the login key (401): it may be expired, revoked, or locked to another IP address. Ask the user to run `connect` again.', undefined, path);
-    }
-    if (res.status >= 300 && res.status < 400) {
-      this.redirects += 1;
-      if (this.redirects >= 3) this.authFailed = true;
-      const redirect = new DaError(
-        401,
-        'UNAUTHORIZED',
-        'The panel redirected to its login page: it did not accept the login key for this command (the key may have expired or been revoked, or the command is outside what the key may do). If several commands fail like this, ask the user to run `connect` again.',
-        undefined,
-        path,
-      );
-      redirect.redirected = true; // lets a caller tell "no such path on this panel" (ssl-classic.js) from a real 401
-      throw redirect;
-    }
-    if (res.status < 300) this.redirects = 0;
-    // read with the same cap as every other answer: a hostile panel must not fill this computer's memory through an upload's reply
-    const limit = opts.maxBytes ? opts.maxBytes + 1 : MAX_BODY_BYTES;
-    const chunks = [];
-    let n = 0;
-    try {
-      if (res.body) {
-        for await (const c of res.body) {
-          n += c.length;
-          if (n > limit) {
-            // leaving the loop cancels the stream: the rest is not read
-            throw new UserError(`The panel's answer to ${path.split('?')[0]} is larger than ${(limit / 1048576).toFixed(1)} MB, more than the connector reads into memory.`);
-          }
-          chunks.push(Buffer.from(c));
-        }
-      }
-    } catch (err) {
-      if (err instanceof UserError) throw err;
-      this.networkFailed = true;
-      throw new UserError(`Could not reach the hosting panel (${err?.cause?.code || err?.code || err?.message || 'network error'}). Check the internet connection.`);
-    }
-    const text = Buffer.concat(chunks).toString('utf8');
-    let payload = text;
-    if (/json/i.test(ctype) && text) {
-      try {
-        payload = JSON.parse(text);
-      } catch {
-        payload = text;
-      }
-    }
-    if (res.status >= 400) {
-      const p = payload && typeof payload === 'object' ? payload : {};
-      const type = p.type || `HTTP_${res.status}`;
-      let message = p.message || p.error || (typeof payload === 'string' ? payload.slice(0, 300) : '');
-      if (res.status === 403) message = message || 'ACCESS_DENIED';
-      throw new DaError(res.status, type, redactor.text(`${type}${message ? ': ' + message : ''}`), p.reason, path);
-    }
-    return { status: res.status, headers: res.headers, body: payload };
   }
 
   get(path, opts) {
