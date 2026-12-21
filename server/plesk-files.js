@@ -324,28 +324,17 @@ export class PleskFiles {
     }
   }
 
-  /** Zips files/folders of one directory into <dir>/<archiveName>.zip. */
-  async archive(dir, names, archiveName) {
-    const d = pleskPath(dir);
-    const base = checkName(String(archiveName).replace(/\.zip$/i, ''));
-    if (!names.length) throw new UserError('Nothing to archive.');
-    names.forEach(checkName);
-    await this.#do('create-archive', { currentDir: d, destinationDir: d }, { json: { ids: names, archiveName: base }, timeoutMs: LONG_MS }, `Could not create ${base}.zip`);
-    const path = `${d === '/' ? '' : d}/${base}.zip`;
-    if (!(await this.exists(path))) throw new UserError(`Plesk said it created ${base}.zip, but it is not there.`);
-    return path;
-  }
-
   /**
-   * Zips ONE path (any depth) from the top of the subscription into /<archiveName>.zip. The zip is made at the top, never inside
+   * Zips paths (any depth) from the top of the subscription into /<archiveName>.zip. The zip is made at the top, never inside
    * a web root (where it could be downloaded for a moment), and holds the full path (httpdocs/blog/...), so unpacking it at the
    * top puts everything back where it was.
    */
-  async archivePath(path, archiveName) {
-    const p = pleskPath(path);
-    if (p === '/') throw new UserError('The top folder of the subscription cannot be archived this way.');
+  async archivePaths(paths, archiveName) {
+    const list = paths.map((p) => pleskPath(p));
+    if (!list.length) throw new UserError('Nothing to archive.');
+    if (list.includes('/')) throw new UserError('The top folder of the subscription cannot be archived this way.');
     const base = checkName(String(archiveName).replace(/\.zip$/i, ''));
-    await this.#do('create-archive', { currentDir: '/', destinationDir: '/' }, { json: { ids: [p.slice(1)], archiveName: base }, timeoutMs: LONG_MS }, `Could not create ${base}.zip`);
+    await this.#do('create-archive', { currentDir: '/', destinationDir: '/' }, { json: { ids: list.map((p) => p.slice(1)), archiveName: base }, timeoutMs: LONG_MS }, `Could not create ${base}.zip`);
     const made = `/${base}.zip`;
     if (!(await this.exists(made))) throw new UserError(`Plesk said it created ${base}.zip, but it is not there.`);
     return made;

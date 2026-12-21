@@ -9,6 +9,7 @@ import { ZipWriter, readZip, extractEntry } from './zip.js';
 import { archiveExt, backupMode, fmChmod, fmCreateArchive, fmExtract, fmList, fmMkdir, fmReadText, fmRemove, fmUpload, fmDiskUsage, isNotFound } from './fm.js';
 import { hasFirewallBlock, mergeHtaccess } from './htaccess.js';
 import { UserError, normalizeDomain, limitOrZero } from './util.js';
+import { assertPlainPath } from './local-guard.js';
 import { isSecretFileName, normPath } from './paths.js';
 import { describeError } from './da.js';
 
@@ -119,10 +120,11 @@ export function targetPaths(domainInput, subfolderInput) {
 // from places that hold credentials or personal data.
 const SENSITIVE_DIR_NAMES = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.docker', '.azure', '.config', '.claude', '.cursor', '.codex', '.password-store', '.local', '.mozilla', '.thunderbird']);
 const PERSONAL_FOLDERS = ['documents', 'downloads', 'desktop', 'pictures', 'videos', 'music', 'movies', 'public', 'library', 'applications'];
-const SYSTEM_PREFIXES = ['/etc', '/usr', '/var', '/bin', '/sbin', '/boot', '/proc', '/dev', '/sys', '/root', '/system', '/private', '/library', '/applications'];
+const SYSTEM_PREFIXES = ['/etc', '/usr', '/var', '/bin', '/sbin', '/boot', '/proc', '/dev', '/sys', '/root', '/system', '/private', '/library', '/applications', '/opt/homebrew', '/opt/local'];
 
 /** `rootReal` must already be a canonical path (fs.realpath resolves symlinks and Windows 8.3 short names). */
 export async function assertSafeLocalDir(rootReal) {
+  assertPlainPath(rootReal, { wsl: true });
   const lower = rootReal.replace(/\\/g, '/').toLowerCase();
   const segs = lower.split('/').filter(Boolean);
   if (segs.some((s) => SENSITIVE_DIR_NAMES.has(s))) {
@@ -405,6 +407,7 @@ export async function deploy({ da, progress = () => {} }, o) {
     throw new UserError('source_dir must be an absolute path on this computer (for example C:\\Users\\me\\project\\dist or /home/me/project/dist): a relative path would be resolved against whatever folder the AI app was started in.');
   }
   let root = resolve(o.sourceDir);
+  assertPlainPath(root, { wsl: true }); // before the disk is touched
   let st;
   try {
     root = await realpath(root); // canonical: no symlink or 8.3 short-name tricks past the checks below

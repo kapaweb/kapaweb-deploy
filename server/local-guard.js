@@ -1,10 +1,39 @@
 // Checks for the files of THIS computer that the file tools upload or write, shared by the Plesk and DirectAdmin versions.
+import { realpathSync } from 'node:fs';
 import { mkdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir, platform } from 'node:os';
 import { octalToDecimal } from './fm.js';
 import { UserError } from './util.js';
 import { configDir } from './store.js';
+
+const slashes = (p) => String(p).replace(/\\/g, '/');
+
+/**
+ * Refuses the special spellings of a path that the system accepts but that hide where it really leads. Called BEFORE anything touches the
+ * disk, and again for the resolved path:
+ *   - a first folder that starts with a dot (macOS has a few system prefixes there that `realpath` hands back unchanged);
+ *   - a network or device path of Windows (looking at one already signs in to that computer). `wsl`: the Linux folders of this computer
+ *     (\\wsl$\..., \\wsl.localhost\...) are fine for a project folder;
+ *   - a colon after the drive letter (a hidden stream of a Windows file).
+ */
+export function assertPlainPath(p, { wsl = false } = {}) {
+  const f = slashes(p);
+  const network = /^\/\/[^/]/.test(f) && !(wsl && /^\/\/wsl(\$|\.localhost)\//i.test(f));
+  if (/^\/+\./.test(f) || network || /^[a-z]:\/.*:/i.test(f)) {
+    throw new UserError('Use the normal path of that file or folder on this computer: system prefixes, network folders and special file names are not accepted.');
+  }
+}
+
+/** The home folder as the system names it, and as it really is when it is itself a link (a home on another disk). */
+function homeFolders() {
+  const home = resolve(homedir());
+  try {
+    return [...new Set([home, realpathSync(home)])];
+  } catch {
+    return [home];
+  }
+}
 
 /**
  * A local file that may be uploaded or written. Refused: hidden folders of the home folder (.ssh, .config, .aws ...), the operating
@@ -14,8 +43,16 @@ import { configDir } from './store.js';
  * land where the system starts programs from.
  */
 export function assertLocalFileAllowed(file) {
-  const home = resolve(homedir());
-  const norm = (p) => p.replace(/\\/g, '/');
+  assertPlainPath(file);
+  const homes = homeFolders();
+  homes.forEach((home) => assertAllowedFrom(home, file));
+  const lower = slashes(file).toLowerCase();
+  const inside = homes.some((home) => lower.startsWith(slashes(home).replace(/\/$/, '').toLowerCase() + '/'));
+  if (!inside && /^(\/users|\/home)\/[^/]+(\/|$)/.test(lower)) throw new UserError('That file is in another user\'s home folder, which the connector does not touch.');
+}
+
+function assertAllowedFrom(home, file) {
+  const norm = slashes;
   const f = norm(file);
   const h = norm(home).replace(/\/$/, '');
   const lower = f.toLowerCase();
@@ -29,12 +66,14 @@ export function assertLocalFileAllowed(file) {
   if ((top === 'library' && second !== 'cloudstorage') || top === 'appdata' || top === 'application data' || top === 'local settings') {
     throw new UserError('That file is in the program-data folder of this computer (keychains, browser profiles, autostart folders): the connector does not read or write there. Use the project\'s own folder.');
   }
+  if (/^(.*\/)?documents\/(windows)?powershell\//.test(rel.join('/').toLowerCase() + '/')) {
+    throw new UserError('That folder holds the start-up scripts of PowerShell: the connector does not read or write there. Use the project\'s own folder.');
+  }
   const own = norm(configDir()).replace(/\/$/, '').toLowerCase();
   if (lower === own || lower.startsWith(own + '/')) throw new UserError('That file is in the connector\'s own folder (its settings and the database exports it made), which it does not upload or overwrite.');
-  if (/^(\/(etc|private\/etc|system|library|usr|bin|sbin|root|proc|sys|dev)(\/|$)|[a-z]:\/(windows|programdata|program files( \(x86\))?)(\/|$))/.test(lower)) {
+  if (/^(\/(etc|private\/etc|system|library|applications|opt\/homebrew|opt\/local|usr|bin|sbin|root|proc|sys|dev)(\/|$)|[a-z]:\/(windows|programdata|program files( \(x86\))?)(\/|$))/.test(lower)) {
     throw new UserError('That file is in a system folder of this computer, which the connector does not read or write.');
   }
-  if (!insideHome && /^(\/users|\/home)\/[^/]+(\/|$)/.test(lower)) throw new UserError('That file is in another user\'s home folder, which the connector does not touch.');
 }
 
 /**
@@ -94,6 +133,7 @@ export async function createLocalTarget(folder, name) {
 export async function realLocalSource(source) {
   if (!isAbsolute(String(source || ''))) throw new UserError('"source" must be an absolute path on this computer.');
   const typed = resolve(source);
+  assertLocalFileAllowed(typed); // before the disk is touched
   const real = await realpath(typed).catch(() => typed);
   return { typed, real };
 }
@@ -108,6 +148,7 @@ const sameDir = (a, b) => (platform() === 'linux' ? a === b : a.toLowerCase() ==
  */
 export async function checkedDumpFile(file, database) {
   const typed = resolve(String(file));
+  assertPlainPath(typed);
   const real = await realpath(typed).catch(() => typed);
   const exportsDir = join(configDir(), 'exports');
   const exportsReal = await realpath(exportsDir).catch(() => resolve(exportsDir));

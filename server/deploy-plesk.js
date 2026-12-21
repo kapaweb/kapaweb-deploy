@@ -10,6 +10,7 @@ import { lstat, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, parse as parsePath } from 'node:path';
 import { readZip } from './zip.js';
+import { assertPlainPath } from './local-guard.js';
 import { assertSafeLocalDir, backupArchiveWarning, buildArchives, collectFiles, stamp, staleFiles } from './deploy.js';
 import { baseOf, dirOf } from './plesk-files.js';
 import { UserError } from './util.js';
@@ -70,7 +71,7 @@ async function readManifest(files, path) {
 
 /** Zips <target> as <WORK>/<name>.zip. The archive is made at the top of the subscription (never inside a web root) and holds the full path (httpdocs/blog/...), so it unpacks at the top. */
 async function archiveTarget(files, t, name) {
-  const made = await files.archivePath(t.target, `kw-bk-${stamp()}`);
+  const made = await files.archivePaths([t.target], `kw-bk-${stamp()}`);
   await files.mkdir(WORK);
   await files.chmod([WORK], 0o700).catch(() => {});
   await files.move(made, `${WORK}/${name}`, { overwrite: false }).catch(async (err) => {
@@ -130,6 +131,7 @@ export async function deployPlesk({ files, progress = () => {} }, o) {
     throw new UserError('source_dir must be an absolute path on this computer (for example C:\\Users\\me\\project\\dist or /home/me/project/dist): a relative path would be resolved against whatever folder the AI app was started in.');
   }
   let root = resolve(o.sourceDir);
+  assertPlainPath(root, { wsl: true }); // before the disk is touched
   let st;
   try {
     root = await realpath(root);

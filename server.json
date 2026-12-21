@@ -7,13 +7,13 @@
     "url": "https://github.com/kapaweb/kapaweb-deploy",
     "source": "github"
   },
-  "version": "0.9.7",
+  "version": "0.9.8",
   "websiteUrl": "https://kapaweb.gr/deploy-with-ai/",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/kapaweb/kapaweb-deploy/releases/download/v0.9.7/kapaweb-connector.mcpb",
-      "fileSha256": "1b0e39e8425f4c909f2ad8e0270e7ede1fb2c4b842552409cadf03bdf322eb70",
+      "identifier": "https://github.com/kapaweb/kapaweb-deploy/releases/download/v0.9.8/kapaweb-connector.mcpb",
+      "fileSha256": "5ba7c0027caab532ee1d2200c9f0d48a77eb7362252dc07a0932d3b3ebf1b161",
       "transport": {
         "type": "stdio"
       }

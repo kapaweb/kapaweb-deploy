@@ -12,7 +12,7 @@ import { LIST_MAX, LIST_SORTS, LIST_TYPES, pageList } from './list-page.js';
 import { UserError } from './util.js';
 import { isSecretFileName } from './paths.js';
 import { deployPlesk, rollbackPlesk, WORK } from './deploy-plesk.js';
-import { assertSafeLocalDir, looksSecret } from './deploy.js';
+import { assertSafeLocalDir, looksSecret, stamp } from './deploy.js';
 import { fillPlaceholders } from './placeholders.js';
 import { LOG_SOURCES, readPleskLogs } from './plesk-logs.js';
 import { checkUrl, EXTRA_CHECK_DOMAINS } from './web.js';
@@ -27,6 +27,7 @@ export function inWebRoot(path) {
 const DOMAIN_LIKE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
 // where files may be written: the web roots, /private and /tmp; the rest of the subscription (settings, SSH keys, package-manager
 // credentials, the connector's own work folder) is not for an AI to change
+const ZIP_DIR = '/tmp/kw-archives';
 const WRITE_ROOTS = new Set(['httpdocs', 'httpsdocs', 'private', 'tmp']);
 const READ_BLOCKED = new Set(['.ssh', '.gnupg', '.aws', '.docker', '.kube', '.azure', '.config', '.npmrc', '.netrc', '.git-credentials', '.pgpass', '.my.cnf']);
 
@@ -327,7 +328,7 @@ export function pleskFileTools(h) {
     {
       name: 'files_archive',
       title: 'Zip files or folders on the server',
-      description: 'Zips files/folders of one folder on the server. Plesk: into <folder>/<name>.zip. DirectAdmin: into /tmp/kw-archives/<name>.zip (never in a web root, which is public; an older DirectAdmin cannot zip: download the folder with files_download instead). Then fetch the zip with files_download and remove it with delete.' + BOTH,
+      description: 'Zips files/folders of one folder on the server into /tmp/kw-archives/<name>.zip (never in a web root, which is public). Then fetch the zip with files_download and remove it: with files_delete on Plesk, with delete on DirectAdmin. On Plesk the zip holds the full path (httpdocs/...). An older DirectAdmin cannot zip: download the folder with files_download instead. Secret files and a whole web root are refused.' + BOTH,
       inputSchema: schema({ folder: S('The folder the items are in.'), names: A('Names (not paths) of the files/folders inside it.'), name: S('Name of the zip, without .zip.'), domain: DOMAIN }, ['folder', 'names', 'name']),
       annotations: WRITE,
       async handler(args, ctx) {
@@ -335,9 +336,32 @@ export function pleskFileTools(h) {
         if (session.panel !== 'plesk') return dafiles.archive(args, ctx);
         const folder = P(args, 'folder');
         assertWritable(folder);
-        const names = reqStringArray(args, 'names', { max: 200 });
+        const sources = reqStringArray(args, 'names', { max: 200 }).map((n) => {
+          if (/[\\/]/.test(n) || n === '.' || n === '..') throw new UserError(`"${n}" is not a name inside ${folder}: give names, not paths.`);
+          if (isUnreadableName(n) || isSecretFileName(n)) throw new UserError(`${n} is a secret or data file and is not put into a zip through the connector.`);
+          const p = `${folder === '/' ? '' : folder}/${n}`;
+          assertReadable(p);
+          if (inWebRoot(p) && p.split('/').filter(Boolean).length === 1) throw new UserError(`${p} is a whole web root: it holds configuration files with passwords. Zip the folders you need inside it.`);
+          return p;
+        });
+        const name = reqString(args, 'name', { max: 100, pattern: /^[A-Za-z0-9][A-Za-z0-9._ -]*$/, what: 'is not a usable archive name (letters, digits, dot, dash, underscore, space)' }).replace(/\.zip$/i, '');
         const { files } = await pleskContext(session, domainOf(args));
-        return { archive: await files.archive(folder, names, reqString(args, 'name', { max: 100 })) };
+        const dest = `${ZIP_DIR}/${name}.zip`;
+        if (await files.exists(dest)) throw new UserError(`${dest} already exists: choose another name, or delete it first.`);
+        for (const p of sources) if (!(await files.exists(p))) throw new UserError(`${p} does not exist.`);
+        // made at the top of the subscription, then moved: the one way of zipping that is proven on real panels, and never public
+        const made = await files.archivePaths(sources, `kw-zip-${stamp()}`);
+        try {
+          await files.mkdir(ZIP_DIR);
+          await files.move(made, dest, { overwrite: false });
+        } catch (err) {
+          await files.remove([made], { permanent: true }).catch(() => {});
+          throw err;
+        }
+        await files.chmod([dest], 0o600).catch(() => {});
+        const info = await files.stat(dest);
+        if (!info || !(info.size > 0)) throw new UserError(`Plesk said the zip was made, but ${dest} is not there (or is empty).`);
+        return { archive: dest, bytes: info.size, note: 'The zip is in /tmp of the subscription (not public), and holds EVERYTHING inside the folders, config files included. Download it with files_download, then remove it with files_delete.' };
       },
     },
     {
