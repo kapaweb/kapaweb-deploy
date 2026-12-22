@@ -51,6 +51,12 @@ export function checkUrl(o) {
   const allowed = o.allowedHosts.some((d) => host === d || host.endsWith('.' + d));
   if (!allowed) throw new UserError(`${host} is not one of this account's domains, so the connector will not request it. Domains: ${o.allowedHosts.join(', ') || 'none'}.`);
   if (o.resolveIp && !isIP(o.resolveIp)) throw new UserError('resolve_ip must be an IP address.');
+  // an address that the PANEL reported (its server address, or an "own domain" that is really a number) is not trusted to be a public one:
+  // Node.js asks no DNS for a number, so the check in `lookup` below would never see it
+  if (process.env.KAPAWEB_CONNECTOR_TEST !== '1') {
+    const literal = [o.resolveIp, isIP(host) ? host : null].find((a) => a && !isPublicAddress(a));
+    if (literal) throw new UserError(`${literal} is a private or local network address, which the connector will not request.`);
+  }
   const method = String(o.method || 'GET').toUpperCase();
   if (!['GET', 'HEAD'].includes(method)) throw new UserError('Only GET and HEAD requests can be sent (this tool only looks, it never changes anything).');
   const lib = u.protocol === 'https:' ? https : http;

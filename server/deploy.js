@@ -10,21 +10,21 @@ import { archiveExt, backupMode, fmChmod, fmCreateArchive, fmExtract, fmList, fm
 import { hasFirewallBlock, mergeHtaccess } from './htaccess.js';
 import { UserError, normalizeDomain, limitOrZero } from './util.js';
 import { assertPlainPath } from './local-guard.js';
-import { isSecretFileName, normPath } from './paths.js';
+import { isDatabaseDump, isSecretFileName, normPath } from './paths.js';
 import { describeError } from './da.js';
 
 const MAX_FILES = 60000;
 const MAX_FILE_BYTES = 200 * 1024 * 1024;
 const PART_BYTES = 30 * 1024 * 1024;
 const BIG_BACKUP_BYTES = 300 * 1024 * 1024;
-const KEEP_BACKUPS = 3;
+const KEEP_BACKUPS = 3; // and up to two more, see backupsToPrune
 const WORK_DIR = '/tmp/kw-deploy';
 const STAMP_RE = '\\d{8}T\\d{9}Z'; // what stamp() produces
 const DATA_FOLDER = /^(uploads|storage|media|files|cache)$/i;
 
 // lower-case: folder names are compared case-insensitively (".Git" and "Node_Modules" are the same folders on Windows/macOS)
 const EXCLUDE_DIRS = new Set(['.git', '.svn', '.hg', 'node_modules', '.idea', '.vscode', '__macosx', '.github', '.ssh', '.claude', '.cursor', 'secrets', 'secret', '.secrets', '.terraform']);
-const SOFT_EXCLUDE_FILES = [/^\.DS_Store$/, /^Thumbs\.db$/i, /^desktop\.ini$/i, /~$/, /\.(swp|swo|bak|old|orig|tmp|log)$/i, /^npm-debug\.log/, /\.(sql|sqlite|sqlite3)(\.gz)?$/i];
+const SOFT_EXCLUDE_FILES = [/^\.DS_Store$/, /^Thumbs\.db$/i, /^desktop\.ini$/i, /~$/, /\.(swp|swo|bak|old|orig|tmp|log)$/i, /^npm-debug\.log/];
 const STORED_EXT = /\.(jpe?g|png|gif|webp|avif|zip|gz|tgz|bz2|7z|rar|woff2?|mp4|webm|mov|mp3|ogg|pdf)$/i;
 // Whole-account and whole-site backups are NEVER published, whatever force_include says: a DirectAdmin backup holds every mailbox, the
 // database contents and the account's password hashes, and its name is predictable (backup-<Mon>-<DD>-<YYYY>-<n>.tar.zst), so a backup
@@ -35,6 +35,7 @@ const BACKUP_ARCHIVE_NAMES = [
   /\.tar\.zst$/i,
   /\.tar$/i,
   /\.(wpress|jpa)$/i, // All-in-One WP Migration, Akeeba
+  /^cpmove-.*\.(tar(\.[a-z0-9]{1,4})?|tgz)$/i, // a whole cPanel account
 ];
 const ARCHIVE_EXT = /\.(zip|tar|tgz|gz|zst|bz2|xz|7z|rar)$/i;
 const BACKUP_WORD = /(^|[^a-z])(backups?|bak|dump|snapshot)([^a-z]|$)/i;
@@ -44,6 +45,16 @@ const BACKUP_LIKE_MIN_BYTES = 1024 * 1024; // an archive called "...backup..." a
 export function isBackupArchive(name, size = Infinity) {
   if (BACKUP_ARCHIVE_NAMES.some((re) => re.test(name))) return true;
   return ARCHIVE_EXT.test(name) && BACKUP_WORD.test(name) && size > BACKUP_LIKE_MIN_BYTES;
+}
+
+/** A database dump, or a small archive that calls itself a backup: left out unless force_include names it (a visitor may be meant to download it). */
+export const isLikelyBackup = (name) => isDatabaseDump(name) || isBackupArchive(name);
+
+/** The note deploy gives about the ones it left out for that reason (null when there are none). */
+export function likelyBackupWarning(skipped) {
+  const list = skipped?.dumps || [];
+  if (!list.length) return null;
+  return `Left out ${list.length} database dump(s) or small backup(s) (${list.slice(0, 5).join(', ')}${list.length > 5 ? ', ...' : ''}): anyone could download them. Move them out of the folder that is deployed. If visitors are really meant to download one, name it in force_include.`;
 }
 
 /** The warning deploy gives when it left backups out (null when it did not). */
@@ -171,7 +182,7 @@ export async function collectFiles(root, { exclude = [], forceInclude = [] } = {
   const forced = matcher(forceInclude);
   const files = [];
   const emptyDirs = [];
-  const skipped = { secrets: [], soft: [], excluded: [], dirs: [], symlinks: [], backups: [] };
+  const skipped = { secrets: [], soft: [], excluded: [], dirs: [], symlinks: [], backups: [], dumps: [] };
   const flagged = [];
   let htaccess = null;
 
@@ -209,8 +220,10 @@ export async function collectFiles(root, { exclude = [], forceInclude = [] } = {
         skipped.excluded.push(rel);
         continue;
       }
-      if (SOFT_EXCLUDE_FILES.some((re) => re.test(ent.name)) && !forced(rel, ent.name)) {
+      const dump = isLikelyBackup(ent.name);
+      if ((dump || SOFT_EXCLUDE_FILES.some((re) => re.test(ent.name))) && !forced(rel, ent.name)) {
         skipped.soft.push(rel);
+        if (dump) skipped.dumps.push(rel);
         continue;
       }
       const st = await stat(abs);
@@ -312,11 +325,31 @@ async function listBackups(da, t, kind = 'backup') {
   }
 }
 
+/** When a backup was made, from the stamp in its name (0 when there is none). */
+function stampTime(name) {
+  const m = [...name.matchAll(/(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)(\d{3})Z/g)].pop();
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], +m[7]) : 0;
+}
+
+/**
+ * Which backups (names of one target, oldest first) may go. Kept: the last KEEP_BACKUPS, and two more, so that a run of deploys that try
+ * to repair a broken site cannot push out the last good state: the first one of the last 24 hours (the site before today's work) and the
+ * newest one older than that.
+ */
+export function backupsToPrune(names, now = Date.now()) {
+  const dayAgo = now - 24 * 3600 * 1000;
+  const keep = new Set(names.slice(-KEEP_BACKUPS));
+  const older = names.filter((n) => stampTime(n) < dayAgo);
+  if (older.length) keep.add(older[older.length - 1]);
+  const today = names.find((n) => stampTime(n) >= dayAgo);
+  if (today) keep.add(today);
+  return names.filter((n) => !keep.has(n));
+}
+
 async function pruneBackups(da, t) {
   let removed = 0;
   for (const kind of ['backup', 'safety']) {
-    const names = await listBackups(da, t, kind);
-    const old = names.slice(0, Math.max(0, names.length - KEEP_BACKUPS));
+    const old = backupsToPrune(await listBackups(da, t, kind));
     // each archive may have a companion "<name>.manifest.json" (the deploy manifest of the state it holds)
     if (old.length) await fmRemove(da, old.flatMap((n) => [`${WORK_DIR}/${n}`, `${WORK_DIR}/${n}.manifest.json`]), { tolerateMissing: true });
     removed += old.length;
@@ -353,6 +386,9 @@ async function makeBackup(da, t, existing, mode) {
   await pruneBackups(da, t);
   return { path: dest, bytes: made.size, skipped, leftOut, partial };
 }
+
+/** Said when a "replace" without a backup moved the old files to the trash. */
+export const TRASHED_NOTE = 'No backup was made, so the old files were moved to the trash of the account (they use disk space until it is emptied). Tell the user; trash_empty deletes them for good.';
 
 const isLeftOutOfPartial = (name) => DATA_FOLDER.test(name) || name === 'wp-content';
 
@@ -402,6 +438,12 @@ export async function deploy({ da, progress = () => {} }, o) {
     throw new UserError('mode "replace" deletes everything in the web root that is not in the new release. Ask the user, and only then call again with confirm_replace: true.');
   }
   if (backupMode === 'none' && !o.confirmNoBackup) throw new UserError('backup "none" needs confirm_no_backup: true, after the user agreed to deploy without a safety copy.');
+  // Without a backup the old files go to the trash instead of being deleted for good: `deploy` is a tool people pre-approve, and these flags
+  // are set by the AI, so one call must never be able to wipe a site with no way back. An older panel has no trash.
+  const toTrash = backupMode === 'none';
+  if (mode === 'replace' && toTrash && da.fileApi === 'legacy') {
+    throw new UserError('This hosting panel (an older DirectAdmin) has no trash, so mode "replace" without a backup would delete the current site with no way back. Nothing was changed. Use backup "full" or "skip_uploads" (with the data folders in "keep"), or mode "update".');
+  }
 
   if (!isAbsolute(String(o.sourceDir || ''))) {
     throw new UserError('source_dir must be an absolute path on this computer (for example C:\\Users\\me\\project\\dist or /home/me/project/dist): a relative path would be resolved against whatever folder the AI app was started in.');
@@ -479,6 +521,8 @@ export async function deploy({ da, progress = () => {} }, o) {
   if (local.skipped.symlinks.length) warnings.push(`${local.skipped.symlinks.length} symbolic link(s) were skipped.`);
   const backupNote = backupArchiveWarning(local.skipped);
   if (backupNote) warnings.push(backupNote);
+  const dumpNote = likelyBackupWarning(local.skipped);
+  if (dumpNote) warnings.push(dumpNote);
   if (!local.files.some((f) => /^index\.(html?|php)$/i.test(f.rel)) && !t.subfolder) warnings.push('There is no index.html or index.php at the top of this folder. Check that it really is the site\'s build output (for example dist or public) and not a parent folder.');
   if (existing.entries.length && !prev && mode === 'update') warnings.push('The web root already had files but no earlier connector deploy: existing files were kept and only overlaid, and no stale files were removed.');
 
@@ -555,7 +599,10 @@ export async function deploy({ da, progress = () => {} }, o) {
     if (mode === 'replace' && existing.entries.length) {
       progress('Clearing the old files…');
       const toDelete = existing.entries.map((e) => e.name).filter((n) => !isKept(n));
-      if (toDelete.length) await fmRemove(da, toDelete.map((n) => `${t.target}/${n}`), { trash: false, tolerateMissing: true });
+      if (toDelete.length) {
+        await fmRemove(da, toDelete.map((n) => `${t.target}/${n}`), { trash: toTrash, tolerateMissing: true });
+        if (toTrash) warnings.push(TRASHED_NOTE);
+      }
     }
 
     step = 'uploading';
@@ -593,7 +640,7 @@ export async function deploy({ da, progress = () => {} }, o) {
     let pruned = 0;
     if (stale.length) {
       progress(`Removing ${stale.length} stale file(s)…`);
-      const r = await fmRemove(da, stale.map((f) => `${t.target}/${f}`), { trash: false, tolerateMissing: true });
+      const r = await fmRemove(da, stale.map((f) => `${t.target}/${f}`), { trash: toTrash, tolerateMissing: true });
       pruned = r.removed;
       if (r.failed.length) warnings.push(`${r.failed.length} stale file(s) could not be removed (they may be gone already): ${r.failed.slice(0, 5).map((p) => p.slice(t.target.length + 1)).join(', ')}.`);
     }

@@ -28,7 +28,8 @@ export function mergeHtaccess(existing, incoming) {
   if (cur.block) {
     const rest = inc.rest.replace(/^\s+/, '');
     // the directive is per file: a later "RewriteEngine Off" would silently switch the firewall block off again
-    if (/^[ \t]*RewriteEngine[ \t]+Off\b/im.test(rest)) {
+    // (read the way Apache reads it: a line that ends in "\" goes on in the next one, and both words may be in quotes)
+    if (/^[ \t]*["']?RewriteEngine["']?[ \t]+["']?Off\b/im.test(rest.replace(/\\\r?\n/g, ''))) {
       throw new UserError('This .htaccess contains "RewriteEngine Off", which would switch off the kapaweb firewall block that is kept at its top (it protects .env and config files). Remove that line and try again.');
     }
     return { content: cur.block + (rest ? '\n' + rest : ''), action: 'merged' };

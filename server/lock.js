@@ -69,10 +69,11 @@ function release(path) {
  * Runs fn while this process holds the lock. Waits (and says so through onWait) when another process holds it, and gives up
  * with a plain message after two minutes. A lock left behind by a process that was killed is taken over.
  * @param {() => Promise<any>} fn
- * @param {{onWait?: (m:string)=>void, waitMs?: number}} [o]
+ * @param {{onWait?: (m:string)=>void, waitMs?: number, name?: string, pollMs?: number, orRun?: boolean}} [o] name: another lock file, for something
+ *   else than the big operations; orRun: when the time is up, run without the lock instead of giving up
  */
-export async function withFileLock(fn, { onWait = () => {}, waitMs = waitFor() } = {}) {
-  const path = join(configDir(), 'exclusive.lock');
+export async function withFileLock(fn, { onWait = () => {}, waitMs = waitFor(), name = 'exclusive.lock', pollMs = 400, orRun = false } = {}) {
+  const path = join(configDir(), name);
   const deadline = Date.now() + waitMs;
   let told = false;
   let vanished = 0;
@@ -94,6 +95,7 @@ export async function withFileLock(fn, { onWait = () => {}, waitMs = waitFor() }
         continue;
       }
       if (Date.now() >= deadline) {
+        if (orRun) return fn();
         throw new UserError(
           `Another deploy, rollback or import of this account is still running (started ${held.startedAt || 'a moment ago'}, process ${held.pid ?? 'unknown'}). Wait for it to finish, then try again. Never run two at once.`,
         );
@@ -102,7 +104,7 @@ export async function withFileLock(fn, { onWait = () => {}, waitMs = waitFor() }
         told = true;
         onWait('Another deploy, rollback or import is running: waiting for it to finish…');
       }
-      await sleep(400);
+      await sleep(pollMs);
     }
   }
   const beat = setInterval(() => utimes(path, new Date(), new Date()).catch(() => {}), HEARTBEAT_MS);

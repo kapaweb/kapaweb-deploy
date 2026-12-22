@@ -2,6 +2,7 @@
 // several), and hands out one of them for a call. `Session` is the whole set; `forAccount(...)` gives the view of ONE account
 // (`AccountSession`) that the tool handlers work with, so a handler never has to know that there are several.
 import { DaClient, verifyPanelHost } from './da.js';
+import { withFileLock } from './lock.js';
 import { PleskClient } from './plesk.js';
 import { PleskWeb } from './plesk-web.js';
 import { Store } from './store.js';
@@ -153,9 +154,12 @@ export class Session {
     if (!wasMemory) await this.#writeFile((list) => list.filter((c) => c.id !== id));
   }
 
-  /** Read-modify-write of the saved file, so an account that another process added in the meantime is not lost. */
+  /**
+   * Read-modify-write of the saved file, so an account that another process added in the meantime is not lost. One process at a time (its
+   * own short lock, not the one of deploy: a deploy can take minutes); when the lock cannot be had it is written anyway, as before.
+   */
   async #writeFile(change) {
-    await this.store.saveConnections(change(await this.store.loadConnections()));
+    await withFileLock(async () => this.store.saveConnections(change(await this.store.loadConnections())), { name: 'connection.lock', waitMs: 5000, pollMs: 25, orRun: true });
   }
 }
 

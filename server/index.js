@@ -37,11 +37,11 @@ if (process.argv.includes('--doctor')) {
 
 // `--print-config [app]`: how to add this connector to an AI app, with this computer's real paths. Prints only; touches nothing.
 if (process.argv.includes('--print-config')) {
-  const { CLIENT_IDS, printConfig } = await import('./clients.js');
+  const { clientId, printConfig } = await import('./clients.js');
   const at = process.argv.indexOf('--print-config');
   const only = process.argv[at + 1] && !process.argv[at + 1].startsWith('--') ? process.argv[at + 1] : undefined;
   process.stdout.write(printConfig(only) + '\n');
-  process.exit(only && !CLIENT_IDS.includes(only.toLowerCase()) ? 2 : 0);
+  process.exit(only && !clientId(only) ? 2 : 0);
 }
 
 // `--connect`: opens the sign-in page for the user during the installation (an AI app runs this before the restart).

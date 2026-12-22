@@ -24,6 +24,7 @@ import {
   redactor,
   reqDomain,
   reqString,
+  readCapped,
   reqStringArray,
   truncate,
   isPlainObject,
@@ -37,13 +38,13 @@ import { hasFirewallBlock, mergeHtaccess } from './htaccess.js';
 import { checkForUpdate } from './update.js';
 import { pleskTools } from './tools-plesk.js';
 import { BACKUP_SECTIONS, daBackupOps } from './tools-da-backup.js';
-import { pleskDbHandlers } from './tools-plesk-db.js';
+import { pleskDbHandlers, saveBeforeDrop } from './tools-plesk-db.js';
 import { pleskFileTools, pleskSiteHandlers } from './tools-plesk-files.js';
 import { trashTools } from './tools-trash.js';
 import { LIST_MAX, LIST_SORTS, LIST_TYPES, pageList } from './list-page.js';
 import { configDir } from './store.js';
 import { checkedDumpFile, createLocalTarget } from './local-guard.js';
-import { absentTlsApi, classicDryRun, classicIssue, classicStatus } from './ssl-classic.js';
+import { absentTlsApi, classicDryRun, classicIssue, classicStatus, parsePanelReply } from './ssl-classic.js';
 
 /** Shown in account_info: an AI app's own safety check (Claude Code auto mode) may block a write to the live hosting. */
 const WRITE_BLOCK_HINT = 'Not an error of the connector: if your app blocks a write to this hosting, stop, say so in one sentence, do not retry or look for another way, and show the user their options (playbook section 17). Before the first change, tell the user what will change and get a clear yes.';
@@ -201,6 +202,38 @@ function cleanLogLine(line, access) {
   return s.length > 600 ? s.slice(0, 600) + ' [line cut]' : s;
 }
 
+/**
+ * The names in the panel's list of subdomains. A current DirectAdmin sends a table: { subdomains: { "0": { subdomain_name: "shop", ... },
+ * "info": { columns, rows, total_pages, ... } } } (seen on real panels, 22/12/2026), so "info" there is not a subdomain called info.
+ * Other shapes (a plain list, names as keys) are read too.
+ */
+export function subdomainNames(body) {
+  const list = Array.isArray(body) ? body : body?.subdomains ?? body?.list ?? body?.rows ?? [];
+  if (!list || typeof list !== 'object') return [];
+  const isTableInfo = (k, v) => k === 'info' && v && typeof v === 'object' && ('columns' in v || 'rows' in v || 'total_pages' in v);
+  return Object.entries(list)
+    .filter(([k, v]) => !isTableInfo(k, v))
+    .map(([k, v]) => (typeof v === 'string' && /^\d+$/.test(k) ? v : v?.subdomain_name ?? v?.subdomain ?? v?.name ?? (/^\d+$/.test(k) ? '' : k)))
+    .map((n) => String(n).trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/** Does the panel list this subdomain now? (50 on a page) */
+async function subdomainExists(da, domain, label) {
+  for (let page = 1; page <= 100; page++) {
+    const { body } = await da.get('/CMD_SUBDOMAIN?' + new URLSearchParams({ json: 'yes', domain, ...(page > 1 ? { page: String(page) } : {}) }));
+    if (subdomainNames(body).some((n) => n === label || n === `${label}.${domain}`)) return true;
+    if (page >= (Number(body?.subdomains?.info?.total_pages) || 1)) return false;
+  }
+  return false;
+}
+
+/** Did the panel say no? (A classic command can do that with an HTTP 200; an answer that says nothing counts as a yes.) */
+const saidNo = (reply) => !['0', '?', '', 'no', 'false'].includes(reply.error);
+
+/** The reason in a panel's "no" (see parsePanelReply), short. */
+const panelSaid = (reply) => redactor.text([reply.text, reply.details, /^\d+$/.test(reply.error) ? '' : reply.error].filter(Boolean).join(' - ')).slice(0, 300) || 'no reason given';
+
 /** Names of the panel's own form fields: a PHP setting called "action" or "domain" would overwrite them in the request. */
 const RESERVED_FORM_FIELDS = /^(action|domain|json|save|type|page|user|select\d*|save_.*)$/i;
 
@@ -239,13 +272,15 @@ function accountDomains(cfg) {
 // ---------------------------------------------------------------------------
 
 
+const PHP_SETTING = /^(memory_limit|max_execution_time)=-?\d{1,9}[KMG]?$/i; // PHP options a cron command may set with -d
+
 /**
  * A cron job runs by itself, for ever, with the account's rights, and survives a disconnect: so the command is limited to what a site really
  * needs: a PHP binary (or curl/wget fetching one https URL) with plain arguments, and output thrown away (>/dev/null, 2>&1). Chaining (; && |),
  * substitution ($( ) and backticks), other programs, and writing to files are refused: a redirection into the home folder would let a
  * fetched URL rewrite .ssh/authorized_keys, .bashrc or a web root's .htaccess every minute, and curl -O / wget without -O- save the
  * fetched file into the home folder. Certificate checks stay on (no -k).
- * NOTE (by design, see the 2026-11-18 review N-03): the PHP branch runs whatever script it is given, and a script can be written with
+ * NOTE (by design, see the 2026-11-18 review N-03): the PHP branch runs whatever script FILE of the account it is given, and a script can be written with
  * write_file, so a cron job is code execution as the account. This check limits the command's syntax; the user's yes before cron_create
  * is the real gate.
  */
@@ -256,7 +291,21 @@ export function checkedCronCommand(command) {
     throw new UserError('A cron command may not chain commands, pipe, redirect into a file, or substitute (; & | < > ` $ ( ) { } \\); its output can only be thrown away with >/dev/null 2>&1. Use one command, with full paths: for example "/usr/local/php83/bin/php /home/<user>/domains/<domain>/public_html/wp-cron.php >/dev/null 2>&1".');
   }
   const [program, ...rest] = body.trim().replace(/(^|\s)-O\s+-(?=\s|$)/g, '$1-O-').split(/\s+/);
-  if (/^\/usr\/(local\/php[0-9.]+\/bin|local\/bin|bin)\/php[0-9.]*(-cli)?$/.test(program)) return;
+  if (/^\/usr\/(local\/php[0-9.]+\/bin|local\/bin|bin)\/php[0-9.]*(-cli)?$/.test(program)) {
+    // PHP's own options come before the script: -d can make it load code from a web address, -r and the like run code from the command
+    // itself. Only harmless ones are let through; what comes after the script belongs to the script. (Quotes are taken off first, like
+    // the shell does: "-r" in quotes is still -r.)
+    const words = rest.map((w) => w.replace(/['"]/g, ''));
+    let at = 0;
+    while (at < words.length) {
+      if (words[at] === '-q' || words[at] === '-f') at += 1;
+      else if (words[at] === '-d' && PHP_SETTING.test(words[at + 1] || '')) at += 2;
+      else if (words[at].startsWith('-d') && PHP_SETTING.test(words[at].slice(2))) at += 1;
+      else break;
+    }
+    if (words[at] && !words[at].startsWith('-') && !words[at].includes(':')) return;
+    throw new UserError('A PHP cron job must run a script of the account: the PHP binary, then the script\'s full path, then the script\'s own arguments, for example "/usr/local/php83/bin/php /home/<user>/domains/<domain>/public_html/wp-cron.php". Of PHP\'s own options only -q, -f and -d memory_limit=..., -d max_execution_time=... are accepted.');
+  }
   const tool = /^\/usr\/(local\/)?bin\/(curl|wget)$/.exec(program)?.[2];
   if (tool) {
     const urls = rest.filter((a) => /^https:\/\/[^\s'"]+$/.test(a));
@@ -376,7 +425,7 @@ export function buildTools() {
       const res = await fetch(PLAYBOOK_URL, { signal: AbortSignal.timeout(10000), redirect: 'error', headers: { 'User-Agent': 'kapaweb-connector' } });
       const type = res.headers.get('content-type') || '';
       if (res.ok && /^text\/(markdown|plain)/i.test(type)) {
-        const text = (await res.text()).slice(0, 400000);
+        const text = await readCapped(res, 400000);
         // only the real playbook counts (not a maintenance page or an error page that answered 200)
         if (text.length > 2000 && /^# kapaweb/i.test(text.trimStart())) return text;
       }
@@ -397,7 +446,7 @@ export function buildTools() {
     name: 'connect',
     title: 'Connect a hosting account (user signs in once)',
     description:
-      'Starts the one-time sign-in. It opens a page on the USER\'S OWN COMPUTER where they type their hosting panel address (DirectAdmin or Plesk, from the welcome e-mail), username and password; the password never reaches you or the chat. The connector swaps it for a restricted login key and forgets the password. After calling this, tell the user to complete the page in their browser. Do NOT ask them to tell you when they are done, and do not end your turn: call account_info with wait_seconds=45 (repeat while it says still_waiting, up to 15 minutes in all), which returns the moment they have signed in; then carry on with the task. (With an older connector that does not know wait_seconds, call account_info every 5 to 10 seconds instead.) A customer can have several hosting accounts: to ADD another one, call connect with force:true (every connected account stays connected). NEVER ask the user for a password, key or token in the chat, and NEVER open, fetch, read or fill in the sign-in page yourself (no browser or fetch tool): only the user types there. After several wrong passwords in a row sign-in is paused (5 minutes, then twice as long each time): if connect says so, tell the user how long and do not call it again before then.',
+      'Starts the one-time sign-in: opens a page on the USER\'S OWN COMPUTER where they type their panel address (DirectAdmin or Plesk, from the welcome e-mail), username and password. The password never reaches you or the chat; on DirectAdmin it is swapped for a restricted login key and forgotten. Tell the user to complete the page in their browser. Do NOT ask them to say when they are done and do not end your turn: call account_info with wait_seconds=45 (repeat while it says still_waiting, up to 15 minutes in all; it returns the moment they have signed in), then carry on. To ADD another hosting account use force:true (connected accounts stay connected). NEVER ask for a password, key or token in the chat, and NEVER open, fetch, read or fill in the sign-in page yourself (no browser or fetch tool): only the user types there. After several wrong passwords sign-in is paused (5 minutes, then twice as long each time): tell the user how long and do not call connect again before then.',
     inputSchema: schema({
       force: B('Start again even if an account is already connected: to ADD another hosting account, to renew a key, or although a sign-in page is still open (only when the user says it is gone).'),
       account: S('Only to sign in again to one account whose key expired: its username (or username@panel). The page then shows that account\'s details.'),
@@ -515,7 +564,7 @@ export function buildTools() {
     name: 'account_info',
     title: 'Accounts, limits and connection status',
     description:
-      'Shows whether the connector is connected and, if so, the hosting account: username, domains, package limits (disk, databases, subdomains, inodes, memory), feature flags (ssh, cron, ...), the server IP for DNS, and when the login key expires. With several accounts connected it first lists them all with their domains; pass `account` to see one in full. Also shows connector_version and says when a newer connector exists. With wait_seconds it waits for a sign-in that is in progress and returns the moment it is done. Read this before deploying; never assume limits.',
+      'Shows whether the connector is connected and the hosting account: username, domains, package limits (disk, databases, subdomains, inodes, memory), feature flags (ssh, cron, ...), the server IP for DNS, when the login key expires, connector_version and whether a newer connector exists. With several accounts connected it lists them all; pass `account` to see one in full. With wait_seconds it waits for a sign-in in progress and returns the moment it is done. Read this before deploying; never assume limits.',
     inputSchema: schema({
       account: S('One connected account, by username (or username@panel), to see it in full. Without it, several accounts are listed briefly.'),
       wait_seconds: N('While the user is signing in (after connect), wait up to this many seconds (at most 55) and return as soon as they have finished. Use 45, and repeat while sign_in.status is still_waiting: the user must never have to tell you that they are done.', { minimum: 0, maximum: 55 }),
@@ -772,7 +821,7 @@ export function buildTools() {
   add({
     name: 'php_probe',
     title: 'Check the effective PHP version, limits and extensions',
-    description: 'Writes a temporary probe file with a random name into the web root, requests it once, and deletes it again (also on failure). Returns the effective PHP version, memory_limit, execution time, upload limits, display_errors, loaded extensions and disabled functions. Use it after every PHP version or settings change. If the domain does not point to this server yet, pass resolve_ip = server_ip from account_info.',
+    description: 'Writes a temporary probe file with a random name into the web root, requests it once and deletes it again (also on failure). Returns the effective PHP version, memory_limit, execution time, upload limits, display_errors, loaded extensions and disabled functions. Use it after every PHP version or settings change. If the domain does not point to this server yet, pass resolve_ip = server_ip from account_info.',
     inputSchema: schema({ domain: S('The domain or subdomain.'), resolve_ip: S('Server IP to connect to instead of DNS (only needed before DNS points here).') }, ['domain']),
     annotations: WRITE,
     async handler(args, { session }) {
@@ -814,9 +863,7 @@ export function buildTools() {
     name: 'list_files',
     title: 'List a folder',
     description:
-      'Lists files and folders. Paths are relative to the account home (for example /domains/example.gr/public_html). Only /domains, /tmp and /public_html are available. ' +
-      `A big folder is never cut off silently: the answer says how many entries match (matched) and where the next page starts (next_offset): call again with offset=<next_offset>, up to ${LIST_MAX} entries per call. ` +
-      'To find things instead of paging: name_contains (part of the name), type (file, dir, link), sort (name, size_desc, modified_desc, modified_asc). summary=true lists nothing and answers "what is in here?": counts, total size, the biggest extensions and files, newest and oldest.',
+      `Lists files and folders. Paths are relative to the account home (for example /domains/example.gr/public_html); only /domains, /tmp and /public_html are available. A big folder is never cut off silently: matched says how many entries fit, and next_offset where the next page starts (call again with offset=<next_offset>, up to ${LIST_MAX} per call). Instead of paging: name_contains, type (file, dir, link), sort (name, size_desc, modified_desc, modified_asc). summary=true lists nothing and gives counts, total size, the biggest extensions and files, newest and oldest.`,
     inputSchema: schema(
       {
         path: S('Folder path.'),
@@ -876,7 +923,7 @@ export function buildTools() {
     name: 'write_file',
     title: 'Write a small file',
     description:
-      'Creates or overwrites a small file. Text by default (up to 1 MB), e.g. .user.ini or an app config: placeholders are filled in by the connector so secrets never pass through the chat: {{KW_DB_PASSWORD:<database>}} inserts the password of a database created with db_create; {{KW_SECRET:<name>}} inserts a secret stored with secret_set (for example a WordPress Application Password); {{KW_RANDOM:<length>}} inserts a fresh random string (for salts, app keys). Writing a web root .htaccess automatically keeps the kapaweb firewall block. Put secrets in files OUTSIDE the web root (e.g. /domains/<domain>/config/...). For one binary file (a photo, a PDF, a favicon, ...) set encoding to "base64" and put its base64 in content, up to 10 MB decoded: it is written byte for byte, with no placeholder substitution (a {{KW_...}} that happens to appear in the decoded bytes is left alone) and no restriction on being inside a web root. For a whole release use deploy, and for a single .htaccess always use text (it needs the placeholder merge, not a byte-for-byte write).',
+      'Creates or overwrites a small file. Text by default (up to 1 MB). Placeholders are filled in by the connector, so secrets never pass through the chat: {{KW_DB_PASSWORD:<database>}} (a database made with db_create), {{KW_SECRET:<name>}} (secret_set), {{KW_RANDOM:<length>}} (a fresh random string). Put secrets in files OUTSIDE the web root (e.g. /domains/<domain>/config/...). Writing a web root .htaccess keeps the kapaweb firewall block; always write it as text. For one binary file (a photo, a PDF, a favicon) set encoding to "base64" and put its base64 in content (up to 10 MB decoded, written byte for byte, placeholders not filled in). For a whole release use deploy.',
     inputSchema: schema(
       {
         path: S('File path.'),
@@ -979,7 +1026,7 @@ export function buildTools() {
   add({
     name: 'delete',
     title: 'Delete files or folders',
-    description: 'Deletes files or folders (with everything inside). Refuses domain folders, the web root itself and the web root .htaccess. Use trash:true (default) so it can be restored from the File Manager trash. An older DirectAdmin (account_info shows connection.file_api "legacy") has no trash: there a deletion is final, and the tool asks for trash:false to make sure that is meant. Only delete what you created or what the user explicitly agreed to delete.',
+    description: 'Deletes files or folders (with everything inside). Refuses domain folders, the web root itself and the web root .htaccess. trash:true (default) can be restored from the File Manager trash. An older DirectAdmin (connection.file_api "legacy" in account_info) has no trash: there a deletion is final, and the tool asks for trash:false to make sure that is meant. Only delete what you created or what the user explicitly agreed to delete.',
     inputSchema: schema({ paths: A('Paths to delete.'), trash: B('Move to the File Manager trash instead of deleting for good (default true).') }, ['paths']),
     annotations: DESTRUCTIVE,
     async handler(args, { session }) {
@@ -1050,7 +1097,7 @@ export function buildTools() {
     exclusive: true, // never two at once (see McpServer)
     title: 'Deploy a local folder to a domain',
     description:
-      'Deploys a folder from THIS computer (the build output, e.g. dist/ or public/) to the domain: packs it with correct file names, makes a backup of the current site, uploads, unpacks, keeps the kapaweb firewall block in .htaccess, removes files that an earlier deploy shipped but this one does not, and verifies. Secrets (.env, keys, credential files) and .git/node_modules are never uploaded, and database dumps only when you list them in force_include. Use dry_run first on an existing site. Afterwards verify with check_url and logs. Mode "replace" clears the web root first and needs the user\'s agreement.',
+      'Deploys a folder from THIS computer (the build output, e.g. dist/ or public/) to the domain: backs up the current site, uploads, unpacks, keeps the kapaweb firewall block in .htaccess, removes files that an earlier deploy shipped but this one does not, and verifies. Secrets (.env, keys, credential files), .git and node_modules are never uploaded; database dumps only when you list them in force_include. Use dry_run first on an existing site. Afterwards verify with check_url and logs. Mode "replace" clears the web root first and needs the user\'s agreement.',
     inputSchema: schema(
       {
         source_dir: S('Absolute path of the build output folder on the user\'s computer (for example /home/me/site/dist or C:\\Users\\me\\site\\dist). Never a parent or home folder.'),
@@ -1144,7 +1191,7 @@ export function buildTools() {
     name: 'db_create',
     title: 'Create a database and user',
     description:
-      'Creates a MySQL/MariaDB database and a user of the same name (<username>_<suffix>) with a strong random password, utf8mb4, reachable from localhost only. The password is stored ONLY in this computer\'s protected storage and is never shown: put it into the app\'s config with write_file using the placeholder {{KW_DB_PASSWORD:<database>}}. The app connects to host "localhost". On a Plesk account the database can also be PostgreSQL (type "postgresql", port 5432, if the hosting plan has it).',
+      'Creates a MySQL/MariaDB database and a user of the same name (<username>_<suffix>) with a strong random password, utf8mb4, reachable from localhost only (host "localhost"). The password is stored ONLY in this computer\'s protected storage and is never shown: put it into the app\'s config with write_file as {{KW_DB_PASSWORD:<database>}}. On a Plesk account it can also be PostgreSQL (type "postgresql", port 5432, if the hosting plan has it).',
     inputSchema: schema({ suffix: S('Short name after the username prefix, lowercase letters, digits and underscore (max 30), e.g. "wp" or "app".'), type: S('Plesk accounts only: "mysql" (default) or "postgresql".', { enum: ['mysql', 'postgresql'] }), domain: S('Plesk accounts only: the subscription, when the login has several.') }, ['suffix']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     async handler(args, ctx) {
@@ -1175,7 +1222,7 @@ export function buildTools() {
     name: 'db_import',
     exclusive: true,
     title: 'Import an SQL dump from this computer',
-    description: 'Imports a .sql or .sql.gz file from the user\'s computer into a database of the account. Any size: the file is streamed from disk, never held in memory (a .gz is first checked to be complete). Before importing: remove CREATE DATABASE / USE lines and DEFINER clauses. With clean:true the database is emptied first, which destroys its current data: only after the user agreed, with confirm_clean:true; the connector then saves a complete export of the current data on this computer (the result says where) and empties the database only if that export ended properly. A large dump takes a while: the progress messages show the upload; after the last byte the server still needs time to load it, so wait for the result and do not start a second import.',
+    description: 'Imports a .sql or .sql.gz file of any size from the user\'s computer into a database of the account. First remove CREATE DATABASE / USE lines and DEFINER clauses. clean:true empties the database first, which destroys its current data: only after the user agreed, with confirm_clean:true; a complete export is then saved on this computer first (the result says where), and nothing is emptied if that export did not end properly. After the last byte is sent the server still needs time to load a large dump: wait for the result and do not start a second import.',
     inputSchema: schema(
       {
         database: S('Database name.'),
@@ -1232,7 +1279,7 @@ export function buildTools() {
   add({
     name: 'db_export',
     title: 'Export a database to a file on this computer',
-    description: `Exports a database as SQL to a gzip-compressed file on THIS computer (default folder: ${join('<connector settings>', 'exports')}; pass folder to choose another) and returns its path. Any size: the dump is streamed to disk, never held in memory, and it is not stored on the server (so it does not use the account's disk quota). The result says complete:true only when the dump ends with its closing line; if complete is false, do not rely on the file. Do this before risky changes, or to move a database to another hosting (db_import takes the .sql.gz as it is). A large database takes a while: the progress messages show how far it is.`,
+    description: 'Exports a database of any size as SQL to a compressed file on THIS computer (default folder: <connector settings>/exports; folder chooses another) and returns its path. Nothing stays on the server. complete:true only when the dump ends with its closing line; if complete is false, do not rely on the file. Do this before risky changes, or to move a database to another hosting (db_import takes the .sql.gz as it is). A large database takes a while: the progress messages show how far it is.',
     inputSchema: schema({ database: S('Database name.'), folder: S('Absolute path of a folder on this computer to put the file in (created if missing). Default: the connector\'s own exports folder.'), domain: S('Plesk accounts only: the subscription, when the login has several.') }, ['database']),
     annotations: WRITE,
     async handler(args, ctx) {
@@ -1249,21 +1296,22 @@ export function buildTools() {
   add({
     name: 'db_drop',
     title: 'Drop a database created by the connector',
-    description: 'Deletes a database and its user, but ONLY if this connector created it. Needs confirm_name equal to the database name and the user\'s explicit agreement. Other databases must be removed by the user in DirectAdmin.',
-    inputSchema: schema({ database: S('Database name.'), confirm_name: S('Repeat the database name to confirm.'), domain: S('Plesk accounts only: the subscription, when the login has several.') }, ['database', 'confirm_name']),
+    description: 'Deletes a database and its user, but ONLY if this connector created it. Needs confirm_name equal to the database name and the user\'s explicit agreement. An export of the data is saved on this computer first (the result says where). Other databases must be removed by the user in the panel.',
+    inputSchema: schema({ database: S('Database name.'), confirm_name: S('Repeat the database name to confirm.'), confirm_no_export: B('Only when the call said that no export could be made, and the user agreed to lose the data.'), domain: S('Plesk accounts only: the subscription, when the login has several.') }, ['database', 'confirm_name']),
     annotations: DESTRUCTIVE,
     async handler(args, ctx) {
-      const { session } = ctx;
+      const { session, progress = () => {} } = ctx;
       if (session.panel === 'plesk') return pdb.drop(args, ctx);
       const database = reqString(args, 'database', { pattern: /^[A-Za-z0-9_]{1,64}$/, what: 'is not a valid database name' });
       if (args.confirm_name !== database) throw new UserError('confirm_name must repeat the database name exactly.');
       await session.load();
       if (!session.createdDatabases().includes(database)) throw new UserError(`${database} was not created by this connector, so it will not be dropped. The user can remove it in DirectAdmin.`);
       const da = await session.da();
+      const saved = await saveBeforeDrop(database, optBool(args, 'confirm_no_export', false), () => exportDatabase(da, database, { progress }));
       await da.request('DELETE', `/api/db-manage/databases/${encodeURIComponent(database)}`);
       await da.request('DELETE', `/api/db-manage/users/${encodeURIComponent(database)}`).catch(() => {});
       await session.forgetDatabase(database);
-      return { dropped: database };
+      return { dropped: database, ...saved };
     },
   });
 
@@ -1273,7 +1321,7 @@ export function buildTools() {
     name: 'secret_set',
     title: 'Store a secret for later (never shown again)',
     description:
-      'Stores a secret you already have, for example a WordPress Application Password you created through its REST API, in this computer\'s protected storage, under a short name you choose. Put {{KW_SECRET:<name>}} in a config file written with write_file (outside the web root) to insert it there; the value itself never appears in a tool result or the chat again after this call. For a brand-new database password use db_create instead, which generates one for you. Calling this again with the same name overwrites it.',
+      'Stores a secret you already have (for example a WordPress Application Password you created through its REST API) in this computer\'s protected storage under a short name. {{KW_SECRET:<name>}} in a config file written with write_file (outside the web root) inserts it there; the value never appears in a tool result or the chat again. The same name overwrites it. For a new database password use db_create, which generates one.',
     inputSchema: schema({ name: S('Short name to store it under, lowercase letters, digits, underscore, hyphen and dot (max 64), e.g. "example.gr-wp-app".'), value: S('The secret value to store.') }, ['name', 'value']),
     annotations: DESTRUCTIVE, // silently overwrites a secret of the same name, like write_file
     async handler(args, { session }) {
@@ -1401,9 +1449,20 @@ export function buildTools() {
     async handler(args, { session }) {
       const domain = reqDomain(args);
       const subdomain = reqString(args, 'subdomain', { pattern: /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/, what: 'must be a single lowercase label' });
-      await (await session.da()).postForm('/CMD_API_SUBDOMAIN?json=yes', { action: 'create', domain, subdomain });
-      await session.recordSubdomain(`${subdomain}.${domain}`); // only these may be deleted again by subdomain_delete
-      return { created: `${subdomain}.${domain}`, web_root: `/domains/${subdomain}.${domain}/public_html` };
+      const full = `${subdomain}.${domain}`;
+      const da = await session.da();
+      // looked up first: what is recorded below may be deleted again by subdomain_delete, WITH its files, so it must never be one that was there before
+      if (await subdomainExists(da, domain, subdomain)) throw new UserError(`${full} already exists, so nothing was created. Use it as it is, or choose another name.`);
+      const hadFolder = (await fmList(da, '/domains')).entries.some((e) => e.name.toLowerCase() === full);
+      const reply = parsePanelReply((await da.postForm('/CMD_API_SUBDOMAIN?json=yes', { action: 'create', domain, subdomain })).body);
+      // (it can say no with an HTTP 200, and an answer that cannot be read is no proof either way: then the panel's list decides)
+      if (saidNo(reply) && !(await subdomainExists(da, domain, subdomain))) throw new UserError(`The panel did not create ${full}: ${panelSaid(reply)}.`);
+      if (!hadFolder) await session.recordSubdomain(full); // only these may be deleted again by subdomain_delete
+      return {
+        created: full,
+        web_root: `/domains/${full}/public_html`,
+        ...(hadFolder ? { note: `/domains/${full} was already there, with whatever is in it: look at it with list_files. subdomain_delete will not remove this subdomain, because that would delete those files too.` } : {}),
+      };
     },
   });
 
@@ -1422,7 +1481,9 @@ export function buildTools() {
       if (!session.createdSubdomains().includes(full)) {
         throw new UserError(`${full} was not created by this connector, so it will not be deleted (deleting a subdomain removes its files). The user can remove it in DirectAdmin.`);
       }
-      await (await session.da()).postForm('/CMD_API_SUBDOMAIN?json=yes', { action: 'delete', domain, select0: subdomain, contents: 'yes' });
+      const da = await session.da();
+      const reply = parsePanelReply((await da.postForm('/CMD_API_SUBDOMAIN?json=yes', { action: 'delete', domain, select0: subdomain, contents: 'yes' })).body);
+      if (saidNo(reply) && (await subdomainExists(da, domain, subdomain))) throw new UserError(`The panel did not delete ${full}: ${panelSaid(reply)}.`);
       await session.forgetSubdomain(full);
       return { deleted: full };
     },
@@ -1545,12 +1606,13 @@ export function buildTools() {
   add({
     name: 'backup_restore',
     title: 'Restore a DirectAdmin account backup',
-    description: 'Restores a backup of the account (website files, e-mail, FTP, database settings) from the list of backup_list. REPLACES the current data of the chosen sections, so: tell the user which backup and which sections will be replaced, get a clear yes, then call with the sections and confirm:true. A safety backup of the current state is ALWAYS made first (the restore does not start if that fails), so a restore can be undone. The restore runs in the background in DirectAdmin (about a minute): afterwards check the site with check_url and logs.',
+    description: 'Restores a backup of the account (website files, e-mail, FTP, database settings) from the list of backup_list. REPLACES the current data of the chosen sections: tell the user which backup and which sections will be replaced, get a clear yes, then call with the sections and confirm:true. A safety backup of the current state is ALWAYS made first (no restore if that fails), so a restore can be undone. It runs in the background in DirectAdmin (about a minute): afterwards check the site with check_url and logs.',
     inputSchema: schema(
       {
         file: S('Backup file name from backup_list.'),
         confirm: B('Must be true, after the user agreed to replace the current data.'),
         sections: A('The parts to restore, named one by one (backup_list file=<name> shows what the backup holds), for example ["domain"] for the website files only.'),
+        confirm_not_saved: A('Only when the call said that the safety backup does not hold some parts, and the user agreed that their current state is not saved: the names of those parts.'),
         safety_wait_seconds: N('How long to wait for the safety backup (default 180).', { minimum: 1, maximum: 600 }),
         domain: S('The account\'s main domain (default: detected).'),
       },
@@ -1567,12 +1629,13 @@ export function buildTools() {
   add({
     name: 'backup_upload',
     title: 'Carry a backup from this computer into the account\'s backups',
-    description: 'Puts a DirectAdmin backup file that is on THIS computer (for example one made on another server, or kept earlier) into /backups of the account, so that backup_restore can use it. Only adds a file: nothing is restored and an existing backup is never replaced. The panel must be able to read the file as a backup (it is checked, and removed again if not). The file must be a .tar.gz or .tar.zst, in an allowed folder of this computer (for example a backups folder next to the project), and a backup of THIS account (a backup that names another account is refused). A file in /backups can then be restored over the account: tell the user which file goes into which account, get a clear yes, then call with confirm:true. Afterwards backup_list file=<name> shows what it holds.',
+    description: 'Puts a DirectAdmin backup file from THIS computer (made on another server, or kept earlier) into /backups of the account, for backup_restore. Only adds a file: nothing is restored, an existing backup is never replaced, and a file the panel cannot read as a backup is removed again. It must be a .tar.gz or .tar.zst in an allowed folder of this computer (for example a backups folder next to the project) and a backup of THIS account: one that names another account is refused. What is in /backups can be restored over the account: tell the user which file goes into which account, get a clear yes, then call with confirm:true. Afterwards backup_list file=<name> shows what it holds.',
     inputSchema: schema(
       {
         source: S('Absolute path of the backup file on this computer.'),
         name: S('Name to give it in /backups (default: the file name). Letters, digits, dot, dash, underscore, ending in .tar.gz or .tar.zst.'),
         confirm: B('Must be true, after the user agreed.'),
+        confirm_unknown_owner: B('Only when the call said that it could not check whose backup it is, and the user confirmed that it is a backup of this account.'),
         domain: S('The account\'s main domain (default: detected).'),
       },
       ['source', 'confirm'],

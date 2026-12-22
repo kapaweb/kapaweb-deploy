@@ -1,11 +1,13 @@
 // db_list / db_create / db_import / db_export / db_drop for PLESK accounts (the same tool names and results as for DirectAdmin;
 // tools.js hands a Plesk account to these). MySQL/MariaDB proven on a real Plesk; PostgreSQL uses the same calls (not yet run for
 // real: the test server's PostgreSQL service is off).
-import { mkdir, open, stat } from 'node:fs/promises';
+import { mkdir, stat } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
+import { assertOneDatabase } from './dump-scan.js';
 import { checkedDumpFile, createLocalTarget } from './local-guard.js';
 import { PleskDb, namePrefix, strongPassword } from './plesk-db.js';
 import { PleskFiles, resolveWebspace } from './plesk-files.js';
+import { describeError } from './da.js';
 import { UserError } from './util.js';
 
 const TYPES = ['mysql', 'postgresql'];
@@ -18,6 +20,23 @@ export async function pleskContext(session, domain) {
   const site = await resolveWebspace(xml, domain);
   const files = new PleskFiles(web, site.id);
   return { web, xml, site, files, db: new PleskDb(web, xml, files, site) };
+}
+
+/**
+ * db_drop saves the data first, like db_import clean does: a database that the connector made months ago can hold a live shop by now.
+ * `exporter` makes the export ({ path, complete }). When it cannot be made nothing is dropped, unless the user agreed to that (`without`).
+ */
+export async function saveBeforeDrop(database, without, exporter) {
+  let problem;
+  try {
+    const saved = await exporter();
+    if (saved.complete) return { data_saved_as: saved.path, data_saved_location: 'this computer (not on the server)' };
+    problem = `the export did not end properly: ${saved.path}`;
+  } catch (err) {
+    problem = describeError(err).replace(/\.$/, '');
+  }
+  if (without) return { data_saved_as: null, note: `No export could be made first (${problem}); the user agreed to that.` };
+  throw new UserError(`The data of ${database} could not be saved on this computer first (${problem}), so the database was NOT dropped. Tell the user; only if they agree to lose the data call again with confirm_no_export:true.`);
 }
 
 /**
@@ -111,21 +130,9 @@ export function pleskDbHandlers(h) {
         progress(`Checking that ${basename(file)} is a complete gzip file…`);
         await assertGzipIntact(file);
       }
-      if (/\.sql$/i.test(file)) {
-        // Plesk runs the file as it is: a dump that makes or drops databases would act outside the one chosen
-        const fd = await open(file, 'r');
-        let head = '';
-        try {
-          const buf = Buffer.alloc(Math.min(st.size, 2 * 1024 * 1024));
-          const { bytesRead } = await fd.read(buf, 0, buf.length, 0);
-          head = buf.subarray(0, bytesRead).toString('latin1');
-        } finally {
-          await fd.close();
-        }
-        if (/^\s*(CREATE\s+DATABASE|DROP\s+DATABASE|USE\s+`?\w)/im.test(head)) {
-          throw new UserError('The dump contains CREATE DATABASE / DROP DATABASE / USE lines, which would act on other databases than the chosen one. Remove them and try again.');
-        }
-      }
+      // Plesk runs the file as it is: a dump that makes or drops databases would act outside the one chosen
+      progress(`Looking through ${basename(file)}…`);
+      await assertOneDatabase(file);
       // emptying a database is only done after its current data is safe
       const saved = clean ? await exportTo(db, row, { progress }) : null;
       const started = Date.now();
@@ -144,15 +151,16 @@ export function pleskDbHandlers(h) {
       return exportTo(db, await db.find(database), { folder: optString(args, 'folder'), progress });
     },
 
-    async drop(args, { session }) {
+    async drop(args, { session, progress = () => {} }) {
       const database = dbName(args);
       if (args.confirm_name !== database) throw new UserError('confirm_name must repeat the database name exactly.');
       await session.load();
       if (!session.createdDatabases().includes(database)) throw new UserError(`${database} was not created by this connector, so it will not be dropped. The user can remove it in Plesk (Databases).`);
       const { db } = await pleskContext(session, domainOf(args));
+      const saved = await saveBeforeDrop(database, optBool(args, 'confirm_no_export', false), async () => exportTo(db, await db.find(database), { progress }));
       await db.drop(database);
       await session.forgetDatabase(database);
-      return { dropped: database };
+      return { dropped: database, ...saved };
     },
   };
 }

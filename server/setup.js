@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
 import { platform } from 'node:os';
+import { win32 } from 'node:path';
 import { randomToken, UserError } from './util.js';
 import { LockedError } from './lockout.js';
 import { provision } from './provision.js';
@@ -168,14 +169,26 @@ function readBody(req, limit = 8192) {
   });
 }
 
+/** A program of Windows itself, by its full path: started by its bare name, Windows would first look for it in the current folder (a project folder can hold anything). */
+const windowsProgram = (name) => win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', name);
+
+/** The program that opens a page in the browser, and its arguments. */
+export function browserCommand(p, url) {
+  if (p === 'win32') return [windowsProgram('cmd.exe'), ['/c', 'start', '', url]]; // '' = the window title `start` expects first
+  return [p === 'darwin' ? 'open' : 'xdg-open', [url]];
+}
+
+/** The programs that put their input on the clipboard, in the order they are tried. */
+export function clipboardCommands(p) {
+  if (p === 'win32') return [[windowsProgram('clip.exe'), []]];
+  return p === 'darwin' ? [['pbcopy', []]] : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]];
+}
+
 export function openInBrowser(url) {
   if (process.env.KAPAWEB_CONNECTOR_NO_BROWSER === '1') return false;
   try {
-    const p = platform();
-    const child =
-      p === 'win32'
-        ? spawn('cmd.exe', ['/c', 'start', '', url], { stdio: 'ignore', detached: true, windowsHide: true }) // '' = the window title `start` expects first
-        : spawn(p === 'darwin' ? 'open' : 'xdg-open', [url], { stdio: 'ignore', detached: true });
+    const [cmd, args] = browserCommand(platform(), url);
+    const child = spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true });
     child.on('error', () => {});
     child.unref();
     return true;
@@ -190,9 +203,7 @@ export function openInBrowser(url) {
  */
 export function copyToClipboard(text) {
   if (process.env.KAPAWEB_CONNECTOR_NO_BROWSER === '1') return false;
-  const p = platform();
-  const candidates = p === 'win32' ? [['clip', []]] : p === 'darwin' ? [['pbcopy', []]] : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]];
-  for (const [cmd, args] of candidates) {
+  for (const [cmd, args] of clipboardCommands(platform())) {
     try {
       const r = spawnSync(cmd, args, { input: text, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, timeout: 3000 });
       if (!r.error && r.status === 0) return true;

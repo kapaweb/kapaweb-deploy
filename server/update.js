@@ -5,7 +5,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { configDir } from './store.js';
-import { VERSION } from './util.js';
+import { VERSION, readCapped } from './util.js';
 
 export const VERSION_URL = 'https://kapaweb.gr/downloads/kapaweb-connector.version.json';
 export const DOWNLOAD_URL = 'https://kapaweb.gr/downloads/kapaweb-connector.mcpb';
@@ -36,7 +36,7 @@ async function readCache(file) {
 async function fetchLatest(fetchFn, url) {
   const res = await fetchFn(url, { signal: AbortSignal.timeout(4000), redirect: 'error', headers: { 'User-Agent': `kapaweb-connector/${VERSION}`, Accept: 'application/json' } });
   if (!res.ok) return null;
-  const j = JSON.parse((await res.text()).slice(0, 4096));
+  const j = JSON.parse(await readCapped(res, 4096));
   return typeof j?.version === 'string' && SEMVER.test(j.version) ? j.version : null;
 }
 

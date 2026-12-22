@@ -4,8 +4,10 @@
 // which the DirectAdmin extractor turns into files literally named "dir\file.js".
 // This writer only ever emits forward slashes, sets the UTF-8 flag, and can add
 // explicit directory entries (empty folders such as Laravel's storage/ dirs).
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { createReadStream } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { pipeline } from 'node:stream';
+import { createInflateRaw, deflateRawSync, inflateRawSync } from 'node:zlib';
 import { UserError } from './util.js';
 
 const CRC_TABLE = (() => {
@@ -205,4 +207,72 @@ export function extractEntry(buf, entry) {
   const data = entry.method === 8 ? inflateRawSync(raw) : Buffer.from(raw);
   if (crc32(data) !== entry.crc) throw new Error(`CRC mismatch for ${entry.name}`);
   return data;
+}
+
+/**
+ * The files inside a zip on this computer, one after the other, each unpacked as a stream (nothing is held in memory; zip64 too).
+ * Yields { name, stream }. A zip that cannot be read (damaged, encrypted, an unknown packing method) is an error, never "empty".
+ */
+export async function* zipEntryStreams(path) {
+  const bad = (why) => new UserError(`The zip could not be looked through (${why}). Nothing was imported. Unpack it and use the .sql file inside.`);
+  const fh = await open(path, 'r');
+  try {
+    const { size } = await fh.stat();
+    const read = async (at, length) => {
+      if (at < 0 || at + length > size) throw bad('it is damaged or cut off');
+      const buf = Buffer.alloc(length);
+      await fh.read(buf, 0, length, at);
+      return buf;
+    };
+    const tailAt = Math.max(0, size - 22 - 65535);
+    const tail = await read(tailAt, size - tailAt);
+    let end = tail.length - 22;
+    while (end >= 0 && tail.readUInt32LE(end) !== 0x06054b50) end -= 1;
+    if (end < 0) throw bad('it is not a zip');
+    let dirSize = tail.readUInt32LE(end + 12);
+    let dirAt = tail.readUInt32LE(end + 16);
+    if (dirAt === 0xffffffff || dirSize === 0xffffffff || tail.readUInt16LE(end + 10) === 0xffff) {
+      const locator = await read(tailAt + end - 20, 20);
+      if (locator.readUInt32LE(0) !== 0x07064b50) throw bad('it is damaged');
+      const end64 = await read(Number(locator.readBigUInt64LE(8)), 56);
+      if (end64.readUInt32LE(0) !== 0x06064b50) throw bad('it is damaged');
+      dirSize = Number(end64.readBigUInt64LE(40));
+      dirAt = Number(end64.readBigUInt64LE(48));
+    }
+    if (dirSize > 64 * 1048576) throw bad('it holds too many files');
+    const dir = await read(dirAt, dirSize);
+    for (let p = 0; p + 46 <= dir.length; ) {
+      if (dir.readUInt32LE(p) !== 0x02014b50) throw bad('it is damaged');
+      const flags = dir.readUInt16LE(p + 8);
+      const method = dir.readUInt16LE(p + 10);
+      let packed = dir.readUInt32LE(p + 20);
+      const unpacked = dir.readUInt32LE(p + 24);
+      const nameEnd = p + 46 + dir.readUInt16LE(p + 28);
+      const extraEnd = nameEnd + dir.readUInt16LE(p + 30);
+      let at = dir.readUInt32LE(p + 42);
+      const name = dir.toString('utf8', p + 46, nameEnd);
+      // sizes that do not fit in 32 bits are in the "zip64" extra field, in this order, only the ones that do not fit
+      for (let x = nameEnd; x + 4 <= extraEnd; x += 4 + dir.readUInt16LE(x + 2)) {
+        if (dir.readUInt16LE(x) !== 1) continue;
+        let q = x + 4 + (unpacked === 0xffffffff ? 8 : 0);
+        if (packed === 0xffffffff) {
+          packed = Number(dir.readBigUInt64LE(q));
+          q += 8;
+        }
+        if (at === 0xffffffff) at = Number(dir.readBigUInt64LE(q));
+      }
+      p = extraEnd + dir.readUInt16LE(p + 32);
+      if (name.endsWith('/') || packed === 0) continue;
+      if (flags & 1) throw bad('it is protected with a password');
+      if (method !== 0 && method !== 8) throw bad('it is packed in a way this connector does not know');
+      const local = await read(at, 30);
+      if (local.readUInt32LE(0) !== 0x04034b50) throw bad('it is damaged');
+      const start = at + 30 + local.readUInt16LE(26) + local.readUInt16LE(28);
+      if (start + packed > size) throw bad('it is damaged or cut off');
+      const src = createReadStream(path, { start, end: start + packed - 1 });
+      yield { name, stream: method === 8 ? pipeline(src, createInflateRaw(), () => {}) : src };
+    }
+  } finally {
+    await fh.close();
+  }
 }

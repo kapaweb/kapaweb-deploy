@@ -12,7 +12,7 @@ import { LIST_MAX, LIST_SORTS, LIST_TYPES, pageList } from './list-page.js';
 import { UserError } from './util.js';
 import { isSecretFileName } from './paths.js';
 import { deployPlesk, rollbackPlesk, WORK } from './deploy-plesk.js';
-import { assertSafeLocalDir, looksSecret, stamp } from './deploy.js';
+import { assertSafeLocalDir, isBackupArchive, looksSecret, stamp } from './deploy.js';
 import { fillPlaceholders } from './placeholders.js';
 import { LOG_SOURCES, readPleskLogs } from './plesk-logs.js';
 import { checkUrl, EXTRA_CHECK_DOMAINS } from './web.js';
@@ -51,7 +51,7 @@ const PROTECTED = new Set(['/', '/httpdocs', '/httpsdocs', '/logs', '/error_docs
 /** Paths the delete/move tools refuse: the folders the subscription is made of, and an add-on domain's root. */
 export function assertNotCore(path, what = 'removed') {
   const depth = path.split('/').filter(Boolean).length;
-  if (PROTECTED.has(path) || (depth === 1 && /\.[a-z]{2,}$/i.test(path))) {
+  if (PROTECTED.has(path) || (depth === 1 && /\.([a-z]{2,}|xn--[a-z0-9-]+)$/i.test(path))) {
     throw new UserError(`${path} is one of the folders the subscription is made of and cannot be ${what} through the connector. Work on what is inside it.`);
   }
 }
@@ -155,9 +155,7 @@ export function pleskFileTools(h) {
       name: 'files_list',
       title: 'List a folder (Plesk)',
       description:
-        'Lists a folder of the Plesk subscription: name, type, size, permissions, modified. Paths are absolute inside the subscription: /httpdocs is the web root, /private is for private files, /logs holds the logs. ' +
-        `A big folder is never cut off silently: the answer says how many entries match (matched) and where the next page starts (next_offset): call again with offset=<next_offset>, up to ${LIST_MAX} entries per call. ` +
-        'To find things instead of paging: name_contains, type (file, dir, link), sort (name, size_desc, modified_desc, modified_asc). summary=true lists nothing and answers "what is in here?": counts, total size, the biggest extensions and files, newest and oldest.' + PLESK,
+        `Lists a folder of the Plesk subscription: name, type, size, permissions, modified. Paths are absolute inside the subscription: /httpdocs is the web root, /private is for private files, /logs holds the logs. A big folder is never cut off silently: matched says how many entries fit, and next_offset where the next page starts (call again with offset=<next_offset>, up to ${LIST_MAX} per call). Instead of paging: name_contains, type (file, dir, link), sort (name, size_desc, modified_desc, modified_asc). summary=true lists nothing and gives counts, total size, the biggest extensions and files, newest and oldest.` + PLESK,
       inputSchema: schema(
         {
           path: S('Folder path, for example /httpdocs. Default /.'),
@@ -213,7 +211,7 @@ export function pleskFileTools(h) {
       name: 'files_write',
       title: 'Write a small file (Plesk)',
       description:
-        'Creates or overwrites a small file (parent folders are created). Text by default (up to 1 MB): placeholders are filled in by the connector so secrets never pass through the chat: {{KW_DB_PASSWORD:<database>}} inserts the password of a database created with db_create; {{KW_SECRET:<name>}} a secret stored with secret_set; {{KW_RANDOM:<length>}} a fresh random string. Secrets are refused inside a web root (/httpdocs...): put such files in /private/. For one binary file set encoding to "base64" (up to 10 MB decoded). For a whole release use deploy; for a big file files_upload.' + PLESK,
+        'Creates or overwrites a small file (parent folders are created). Text by default (up to 1 MB). Placeholders are filled in by the connector, so secrets never pass through the chat: {{KW_DB_PASSWORD:<database>}} (a database made with db_create), {{KW_SECRET:<name>}} (secret_set), {{KW_RANDOM:<length>}} (a fresh random string). Secrets are refused inside a web root (/httpdocs...): put such files in /private/. For one binary file set encoding to "base64" (up to 10 MB decoded). For a whole release use deploy; for a big file files_upload.' + PLESK,
       inputSchema: schema(
         {
           path: S('File path.'),
@@ -328,7 +326,7 @@ export function pleskFileTools(h) {
     {
       name: 'files_archive',
       title: 'Zip files or folders on the server',
-      description: 'Zips files/folders of one folder on the server into /tmp/kw-archives/<name>.zip (never in a web root, which is public). Then fetch the zip with files_download and remove it: with files_delete on Plesk, with delete on DirectAdmin. On Plesk the zip holds the full path (httpdocs/...). An older DirectAdmin cannot zip: download the folder with files_download instead. Secret files and a whole web root are refused.' + BOTH,
+      description: 'Zips files/folders of one folder on the server into /tmp/kw-archives/<name>.zip (never in a web root, which is public). Fetch it with files_download, then remove it (files_delete on Plesk, delete on DirectAdmin). On Plesk the zip holds the full path (httpdocs/...). An older DirectAdmin cannot zip: download the folder with files_download. Secret files and a whole web root are refused.' + BOTH,
       inputSchema: schema({ folder: S('The folder the items are in.'), names: A('Names (not paths) of the files/folders inside it.'), name: S('Name of the zip, without .zip.'), domain: DOMAIN }, ['folder', 'names', 'name']),
       annotations: WRITE,
       async handler(args, ctx) {
@@ -405,6 +403,7 @@ export function pleskFileTools(h) {
         const folder = P(args, 'folder');
         assertWritable(`${folder === '/' ? '' : folder}/${name}`);
         assertNotCore(`${folder === '/' ? '' : folder}/${name}`, 'overwritten');
+        if (inWebRoot(`${folder}/`) && [name, basename(local)].some((n) => isBackupArchive(n))) throw new UserError(`${basename(local)} is a backup of a site or an account (or calls itself one), so it is not put into a web root: anyone could download it. Use /private, or give it another name if it really is a file for visitors.`);
         const mode = args.mode ? checkedMode(args.mode) : 0o644;
         const { files } = await pleskContext(session, domainOf(args));
         await files.mkdir(folder);

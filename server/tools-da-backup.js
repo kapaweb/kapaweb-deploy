@@ -89,6 +89,10 @@ export class TarOwnerScan {
         const name = (this.longName ?? (prefix ? `${prefix}/${cString(h.subarray(0, 100))}` : cString(h.subarray(0, 100)))).replace(/^\.\//, '');
         this.longName = null;
         const size = tarNumber(h.subarray(124, 136));
+        if (!Number.isSafeInteger(size) || size < 0) {
+          this.result = null; // not a tar at all (or a damaged one): without a real size there is no next entry to go to
+          return;
+        }
         const type = String.fromCharCode(h[156] || 48);
         this.dataLeft = size;
         this.left = size + ((512 - (size % 512)) % 512);
@@ -206,24 +210,39 @@ export function daBackupOps(h) {
     return Object.fromEntries(sections.map((s, i) => [`select${i}`, s]));
   }
 
-  /** Queues a backup and waits until its file shows up in the list. Returns { file } or { file: null, ... } when it was not finished in time. */
-  async function createAndWait(da, domain, sections, domains, waitSeconds, progress) {
+  /** What a new file in the list holds: [] while the panel cannot read it (another kind of file, or a backup that is still being written). */
+  const readable = (da, domain, file) => contents(da, domain, file).catch(() => []);
+
+  /**
+   * Queues a backup and waits until its file shows up in the list and the panel can read it: a name alone proves nothing (a hacked site can
+   * put a file in /backups, and somebody can make a small backup in DirectAdmin at the same moment). `needed`: the parts it must hold; a file
+   * that lacks some is not the one that was waited for, or the account has nothing of them: when no better one shows up in time it is
+   * returned with `lacks`, for the caller to decide.
+   * Returns { file, inside, lacks }, or { file: null } when it was not finished in time.
+   */
+  async function createAndWait(da, domain, sections, domains, waitSeconds, progress, needed = []) {
     const before = new Set(await listNames(da, domain));
     const body = { ...selects(sections), domain, json: 'yes', action: 'backup', form_version: '4', ...Object.fromEntries(domains.map((d, i) => [`domains${i}`, d])) };
     await da.postJson(`${CMD}?json=yes`, body);
     const until = Date.now() + waitSeconds * 1000;
     let last = 0;
+    let best = null;
     while (Date.now() < until) {
       await sleep(Math.min(pollMs(), Math.max(until - Date.now(), 1)));
       const now = await listNames(da, domain);
-      const fresh = now.filter((n) => !before.has(n));
-      if (fresh.length) return { file: fresh[fresh.length - 1] };
+      for (const file of now.filter((n) => !before.has(n)).reverse()) {
+        const inside = await readable(da, domain, file);
+        if (!inside.length) continue;
+        const lacks = needed.filter((s) => !inside.includes(s));
+        if (!best || lacks.length < best.lacks.length) best = { file, inside, lacks };
+      }
+      if (best && !best.lacks.length) return best;
       if (Date.now() - last > 15000) {
         progress?.(`Backup queued, waiting for DirectAdmin to finish it… ${Math.round((until - Date.now()) / 1000)}s left`);
         last = Date.now();
       }
     }
-    return { file: null };
+    return best || { file: null };
   }
 
   async function list(args, { session }) {
@@ -331,9 +350,13 @@ export function daBackupOps(h) {
       throw new UserError('A backup in /backups can then be restored over this account (e-mail accounts, forwarders, databases, website files). Tell the user which file from this computer goes into which account; only after their clear yes call again with confirm:true.');
     }
     // A DirectAdmin backup names its account in backup/user.conf: a backup of ANOTHER account is not carried in (a restore of it would
-    // put that account's mail and data here). Read cheaply from the start of the archive; when it cannot be told, the confirm above is the check.
+    // put that account's mail and data here). Read cheaply from the start of the archive; when it cannot be compared, the user has to say so.
     const owner = await backupOwner(local, ext);
     const me = String((await session.username()) || '').toLowerCase();
+    if ((!owner || !me) && args.confirm_unknown_owner !== true) {
+      const why = owner ? `it names "${owner}", but the name of the connected account is not known right now` : ext === 'zst' && typeof zlib.createZstdDecompress !== 'function' ? 'this Node.js cannot open .zst files' : 'the file does not say it where a DirectAdmin backup does';
+      throw new UserError(`It could not be checked which account ${basename(local)} is a backup of (${why}). A restore of another account's backup would put that account's mail and data here. Nothing was uploaded. Ask the user whether it really is a backup of ${me || 'this account'}; only after their clear yes call again with confirm_unknown_owner:true as well.`);
+    }
     if (owner && me && owner.toLowerCase() !== me) {
       throw new UserError(`${basename(local)} is a backup of the DirectAdmin account "${owner}", not of ${me}. A backup of another account is not carried into this one through the connector (a restore would put that account's mail and data here). For a move between accounts, ask kapaweb support for an administrator restore. Nothing was uploaded.`);
     }
@@ -460,14 +483,19 @@ export function daBackupOps(h) {
     const missing = wanted.filter((x) => !inside.includes(x));
     if (missing.length) throw new UserError(`${file} does not hold: ${missing.join(', ')}. It holds: ${inside.join(', ')}.`);
     const sections = [...new Set(wanted)];
+    const notSaved = optStringArray(args, 'confirm_not_saved', { max: 30, itemMax: 30 });
     // the current state is always saved first: a restore can then always be undone. If that cannot be done, nothing is restored.
     progress?.('Saving the current state first (safety backup)…');
     await roomWarning(da);
     const domains = await allDomains(da, domain);
-    const made = await createAndWait(da, domain, BACKUP_SECTIONS, domains, optInt(args, 'safety_wait_seconds', 180, { min: 1, max: 600 }), progress);
+    const made = await createAndWait(da, domain, BACKUP_SECTIONS, domains, optInt(args, 'safety_wait_seconds', 180, { min: 1, max: 600 }), progress, sections.filter((x) => !notSaved.includes(x)));
     if (!made.file) {
       throw new UserError('The safety backup of the current state was not finished in time, so NOTHING was restored. Look with backup_list; when the new backup is there, call backup_restore again (or give a larger safety_wait_seconds).');
     }
+    if (made.lacks.length) {
+      throw new UserError(`The safety backup of the current state (${made.file}) does not hold: ${made.lacks.join(', ')}. So those parts could not be brought back after the restore, and NOTHING was restored. The account may simply have nothing of them now; or this is not the backup that was asked for, and that one was not finished in time (backup_list shows what is there). Tell the user; only if they agree that the current state of those parts is not saved call again with confirm_not_saved:${JSON.stringify(made.lacks)}.`);
+    }
+    const unsaved = sections.filter((x) => !made.inside.includes(x));
     // the file is looked at again just before it is used (a backup can be replaced while the safety backup runs)
     const again = await contents(da, domain, file);
     const lost = sections.filter((x) => !again.includes(x));
@@ -480,6 +508,7 @@ export function daBackupOps(h) {
       restored_from: file,
       sections: sections.map((s) => ({ section: s, what: SECTION_HELP[s] || s })),
       safety_backup: made.file,
+      ...(unsaved.length ? { not_in_safety_backup: unsaved } : {}),
       note: `DirectAdmin runs the restore in the background, usually within a minute; its API gives no "finished" signal. Wait about two minutes, then prove the result yourself (check_url, read_file of something that must have come back, logs). To undo, restore ${made.file} the same way.`,
     };
   }

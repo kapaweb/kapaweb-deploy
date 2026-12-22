@@ -108,6 +108,8 @@ export function connectTarget(host, port, pinnedIp) {
   if (process.env.KAPAWEB_CONNECTOR_TEST === '1') {
     if (process.env.KAPAWEB_TEST_BASE_URL) {
       const u = new URL(process.env.KAPAWEB_TEST_BASE_URL);
+      // a switch for the tests must not be able to send a key anywhere else than to this computer
+      if (!['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) throw new UserError('KAPAWEB_TEST_BASE_URL may only point to this computer (127.0.0.1). It is for the connector\'s own tests: remove it.');
       const https = u.protocol === 'https:';
       const connectHost = u.hostname;
       const connectPort = Number(u.port) || (https ? 443 : 80);

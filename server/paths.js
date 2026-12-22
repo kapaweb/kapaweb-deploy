@@ -65,6 +65,12 @@ export function docrootInfo(p) {
   return null;
 }
 
+/** /domains/<domain>: the folder that holds a domain's web root, its private files and the connector's deploy records. */
+export function isWholeDomain(p) {
+  const s = segments(p);
+  return s[0] === 'domains' && s.length === 2;
+}
+
 export function assertDeletable(p) {
   assertWritable(p);
   const s = segments(p);
@@ -113,6 +119,7 @@ export function assertNotInternal(p, { allowDeleteOfBackupFile = false } = {}) {
  * kapaweb firewall block (write_file and deploy merge into it and keep the block; a move would drop it).
  */
 export function assertNotWebRootTarget(p, { allowHtaccess = false } = {}) {
+  if (isWholeDomain(p)) throw new UserError(`${p} is the whole folder of a domain (its web root, its private files and the connector's deploy records) and cannot be replaced. Work on what is inside it, for example ${p}/public_html/<name>.`);
   const info = docrootInfo(p);
   if (!info) return;
   if (info.rel === '') throw new UserError(`${p} is a web root and cannot be replaced as a whole; work on its contents.`);
@@ -169,7 +176,15 @@ export function isSecretFileName(name) {
 // configuration files of other CMSes / frameworks that hold passwords: read_file and downloads refuse them (deploy still ships them: an app needs its settings.php)
 const CONFIG_WITH_SECRETS = /^(env\.php|settings(\.local)?\.php|localsettings\.php|database\.yml|parameters\.yml|secrets\.yml|master\.key|config\.local\.php|local\.xml)$/i;
 
+// a database file or dump, also when it is packed: shop.sql, shop.sql.gz, db-shop-<time>.sql.zip (what a Plesk export is called), shop.dump
+const DATABASE_FILE = /\.(sql|sqlite|sqlite3|db|dump)(\.(gz|tgz|zip|bz2|xz|zst|7z|rar|lz4|br|z))?$/i;
+
 /** Data files that read_file will not return (dumps are big and full of user data). */
 export function isUnreadableName(name) {
-  return isSecretFileName(name) || CONFIG_WITH_SECRETS.test(name.replace(BACKUP_SUFFIX, '')) || /\.(sql|sqlite|sqlite3|db)(\.gz)?$/i.test(name);
+  return isSecretFileName(name) || CONFIG_WITH_SECRETS.test(name.replace(BACKUP_SUFFIX, '')) || DATABASE_FILE.test(name);
+}
+
+/** A database dump (deploy leaves it out unless it is named in force_include). A bare ".db" is not one: Thumbs.db, or a small data file of an app. */
+export function isDatabaseDump(name) {
+  return DATABASE_FILE.test(name) && !/\.db$/i.test(name);
 }

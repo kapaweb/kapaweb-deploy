@@ -2,7 +2,7 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { lstat, rm } from 'node:fs/promises';
 
-export const VERSION = '0.9.8';
+export const VERSION = '0.9.9';
 export const PLAYBOOK_URL = 'https://kapaweb.gr/deploy-with-ai/playbook.md';
 
 /** An error whose message is meant to be read by the AI (and the user) verbatim. */
@@ -100,6 +100,17 @@ const TOKEN_SHAPES = [
   /\bglpat-[0-9A-Za-z_-]{20,}/g,
   /\bAIza[0-9A-Za-z_-]{35}\b/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, // a JSON web token
+  /\bwhsec_[A-Za-z0-9+/=]{20,}/g,
+  /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g,
+];
+// the password of a database connection is told by its place, not by a name: new PDO(dsn, user, 'x'), mysqli_connect(host, user, 'x', db),
+// $db->connect(host, user, 'x'), mysqli_real_connect($link, host, user, 'x'). (Every part is bounded: a long line must not cost quadratic time.)
+// An argument may be put together ("mysql:host=" . $h . ";dbname=x") and may call something (getenv('DB_USER')).
+const QUOTED = `"[^"\\r\\n]{0,300}"|'[^'\\r\\n]{0,300}'`;
+const CALL_ARG = `(?:${QUOTED}|\\((?:${QUOTED}|[^()'"]){0,100}\\)|[^,'"()]){1,200},`;
+const POSITIONAL_PASSWORD = [
+  new RegExp(`((?:\\bnew\\s{1,10}\\\\?(?:PDO|mysqli)|\\bmysqli?_p?connect|->(?:real_)?connect)\\s{0,10}\\((?:${CALL_ARG}){2}\\s{0,40})(['"])([^'"\\r\\n]{1,300})\\2`, 'gi'),
+  new RegExp(`(\\bmysqli_real_connect\\s{0,10}\\((?:${CALL_ARG}){3}\\s{0,40})(['"])([^'"\\r\\n]{1,300})\\2`, 'gi'),
 ];
 // Cookie / Set-Cookie header lines: the whole value is a session secret
 const COOKIE_LINE = /((?:^|\n)\s*(?:set-)?cookie\s*:\s*)([^\r\n]{4,})/gi;
@@ -152,6 +163,7 @@ export class Redactor {
     scrub(DASH_P);
     out = out.replace(KEY_VALUE_QUOTED, (m, before, q, value) => (value.includes(MARK) ? m : `${before}${q}[redacted]${q}`));
     out = out.replace(PHP_DEFINE, (m, before, q, value) => (value.includes(MARK) ? m : `${before}${q}[redacted]${q}`));
+    for (const re of POSITIONAL_PASSWORD) out = out.replace(re, (m, before, q, value) => (value.includes(MARK) ? m : `${before}${q}[redacted]${q}`));
     out = out.replace(COOKIE_LINE, '$1[redacted]');
     for (const re of TOKEN_SHAPES) out = out.replace(re, '[redacted token]');
     if (kept.length) out = out.replace(new RegExp(`${MARK}(\\d+)${MARK}`, 'g'), (_m, i) => kept[Number(i)]);
@@ -249,6 +261,23 @@ export function normalizeDomain(raw, name = 'domain') {
     throw new UserError(`Argument "${name}" is not a valid domain name.`);
   }
   return d;
+}
+
+/**
+ * The text of a fetch() answer, at most `max` bytes of it: the rest is not read (whoever answers must not be able to fill this
+ * computer's memory).
+ */
+export async function readCapped(res, max) {
+  if (!res.body || typeof res.body[Symbol.asyncIterator] !== 'function') return (await res.text()).slice(0, max);
+  const chunks = [];
+  let n = 0;
+  for await (const c of res.body) {
+    const b = Buffer.from(c);
+    chunks.push(n + b.length > max ? b.subarray(0, max - n) : b);
+    n += b.length;
+    if (n >= max) break; // leaving the loop cancels the stream
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 export function pretty(value) {

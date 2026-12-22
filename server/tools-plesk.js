@@ -5,6 +5,7 @@
 // STATUS: every call below was run against a real Plesk (Obsidian 18.0.80, 2026-10-15) on a test customer; see PLESK_SUPPORT.md.
 import { PleskNode } from './plesk-node.js';
 import { fillPlaceholders } from './placeholders.js';
+import { inWebRoot } from './tools-plesk-files.js';
 import { UserError } from './util.js';
 
 const MODES = ['production', 'development'];
@@ -28,7 +29,7 @@ export function pleskTools(h) {
   const { schema, S, B, A, READ, WRITE, DESTRUCTIVE, optString, optBool, reqString } = h;
   const nodeFor = async (session) => new PleskNode(await session.web(), await session.plesk());
   const DOMAIN = S('A domain of this Plesk account (for example example.gr).');
-  const PLESK_ONLY = ' Plesk accounts only (connected with the stored Plesk password).';
+  const PLESK_ONLY = ' Plesk accounts only.';
 
   /** The domain id for a call; without a domain name, the first domain Node.js is on, else the only subscription. */
   async function idFor(node, session, domain) {
@@ -106,7 +107,7 @@ export function pleskTools(h) {
     {
       name: 'node_configure',
       title: 'Node.js: set version, application root, startup file ... (Plesk)',
-      description: 'Changes the Node.js settings of a domain: Node version ("20", "21.7" or a full version, as node_versions lists), package manager (npm, yarn or pnpm), document root, application root (where package.json is), startup file (for example app.js), and mode (production or development). Give at least one; they are applied one by one. Returns the settings afterwards.' + PLESK_ONLY,
+      description: 'Changes the Node.js settings of a domain: Node version ("20", "21.7" or a full version, as node_versions lists), package manager (npm, yarn or pnpm), document root, application root (where package.json is), startup file (for example app.js) and mode (production or development). Give at least one; they are applied one by one. Returns the settings afterwards.' + PLESK_ONLY,
       inputSchema: schema({
         domain: DOMAIN,
         version: S('Node version, e.g. "20", "21.7" or "20.20.2" (see node_versions).'),
@@ -129,6 +130,8 @@ export function pleskTools(h) {
         if (![version, manager, docRoot, appRoot, startup, mode].some(Boolean)) throw new UserError('Give at least one setting to change.');
         if (manager && !MANAGERS.includes(manager)) throw new UserError(`package_manager must be one of: ${MANAGERS.join(', ')}.`);
         if (mode && !MODES.includes(mode)) throw new UserError(`mode must be one of: ${MODES.join(', ')}.`);
+        // everything below the document root can be downloaded by anyone: "/" or "/private" there would publish the configuration files
+        if (docRoot && !inWebRoot(safePath(docRoot, 'document_root'))) throw new UserError('document_root must be a web root or a folder inside one (for example /httpdocs or /httpdocs/public): everything in it is public, and /private holds files with passwords. Nothing was changed.');
         const id = await node.domainId(domain);
         const handlerId = version ? await node.resolveHandler(id, version) : null; // (before anything is changed: a wrong version stops the call)
         const changed = [];
@@ -159,7 +162,7 @@ export function pleskTools(h) {
     {
       name: 'node_run',
       title: 'Node.js: run an npm command such as a build script (Plesk)',
-      description: 'Runs `npm <command>` (or yarn/pnpm) in the application root of a domain and returns its exit code and output, for example command "ls", "audit", "test" or "run build" (a script of package.json). Called without `command` it lists what Plesk offers. Meant for short jobs (a long build is better done on this computer and deployed with deploy). Do not start the server itself this way: Plesk starts and restarts the app.' + PLESK_ONLY,
+      description: 'Runs `npm <command>` (or yarn/pnpm) in the application root of a domain and returns its exit code and output, for example "ls", "audit", "test" or "run build" (a script of package.json). Without `command` it lists what Plesk offers. For short jobs: a long build is better done on this computer and deployed. Do not start the server itself this way: Plesk starts and restarts the app.' + PLESK_ONLY,
       inputSchema: schema({
         domain: DOMAIN,
         command: S('What to give the package manager, e.g. "run build", "ls", "audit". Without it the available commands are listed.'),
@@ -197,7 +200,7 @@ export function pleskTools(h) {
     {
       name: 'node_env_set',
       title: 'Node.js: set or remove environment variables (Plesk)',
-      description: 'Sets (adds or changes) and removes custom environment variables of the application of a domain; the others stay. Secrets never pass through the chat: use the placeholders {{KW_DB_PASSWORD:<database>}} (a database made with db_create), {{KW_SECRET:<name>}} (secret_set) and {{KW_RANDOM:<8-64>}} in a value. The app picks the change up when it restarts (node_restart).' + PLESK_ONLY,
+      description: 'Sets (adds or changes) and removes environment variables of the application of a domain; the others stay. Secrets never pass through the chat: use {{KW_DB_PASSWORD:<database>}} (a database made with db_create), {{KW_SECRET:<name>}} (secret_set) and {{KW_RANDOM:<8-64>}} in a value. The app picks the change up when it restarts (node_restart).' + PLESK_ONLY,
       inputSchema: schema({
         domain: DOMAIN,
         set: { type: 'object', description: 'Variables to set: { "NODE_ENV": "production", "DB_PASSWORD": "{{KW_DB_PASSWORD:app_db}}" }.', additionalProperties: { type: 'string' } },

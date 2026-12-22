@@ -11,12 +11,11 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, parse as parsePath } from 'node:path';
 import { readZip } from './zip.js';
 import { assertPlainPath } from './local-guard.js';
-import { assertSafeLocalDir, backupArchiveWarning, buildArchives, collectFiles, stamp, staleFiles } from './deploy.js';
+import { TRASHED_NOTE, assertSafeLocalDir, backupArchiveWarning, backupsToPrune, buildArchives, collectFiles, likelyBackupWarning, stamp, staleFiles } from './deploy.js';
 import { baseOf, dirOf } from './plesk-files.js';
 import { UserError } from './util.js';
 
 export const WORK = '/.kapaweb-deploy';
-const KEEP_BACKUPS = 3;
 const STAMP_RE = '\\d{8}T\\d{9}Z';
 const MAX_VERIFY_DIRS = 400;
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -52,8 +51,7 @@ async function listBackups(files, t, kind = 'backup') {
 
 async function pruneBackups(files, t) {
   for (const kind of ['backup', 'safety']) {
-    const names = await listBackups(files, t, kind);
-    const old = names.slice(0, Math.max(0, names.length - KEEP_BACKUPS));
+    const old = backupsToPrune(await listBackups(files, t, kind));
     if (old.length) await files.remove(old.flatMap((n) => [`${WORK}/${n}`, `${WORK}/${n}.manifest.json`]), { permanent: true });
   }
 }
@@ -126,6 +124,7 @@ export async function deployPlesk({ files, progress = () => {} }, o) {
     throw new UserError('mode "replace" deletes everything in the target folder that is not in the new release. Ask the user, and only then call again with confirm_replace: true.');
   }
   if (backupMode === 'none' && !o.confirmNoBackup) throw new UserError('backup "none" needs confirm_no_backup: true, after the user agreed to deploy without a safety copy.');
+  const toTrash = backupMode === 'none'; // without a backup the old files go to the trash, never away for good (see deploy.js)
 
   if (!isAbsolute(String(o.sourceDir || ''))) {
     throw new UserError('source_dir must be an absolute path on this computer (for example C:\\Users\\me\\project\\dist or /home/me/project/dist): a relative path would be resolved against whatever folder the AI app was started in.');
@@ -183,6 +182,8 @@ export async function deployPlesk({ files, progress = () => {} }, o) {
   if (local.skipped.symlinks.length) warnings.push(`${local.skipped.symlinks.length} symbolic link(s) were skipped.`);
   const backupNote = backupArchiveWarning(local.skipped);
   if (backupNote) warnings.push(backupNote);
+  const dumpNote = likelyBackupWarning(local.skipped);
+  if (dumpNote) warnings.push(dumpNote);
   if (!all.some((f) => /^(index\.(html?|php)|package\.json|app\.js|server\.js)$/i.test(f.rel)) && !t.subfolder) {
     warnings.push('There is no index.html, index.php or package.json at the top of this folder. Check that it really is the site\'s or app\'s folder and not a parent folder.');
   }
@@ -233,7 +234,10 @@ export async function deployPlesk({ files, progress = () => {} }, o) {
     if (mode === 'replace' && existing.entries.length) {
       progress('Clearing the old files…');
       const toDelete = existing.entries.map((e) => e.name).filter((n) => !isKept(n));
-      if (toDelete.length) await files.remove(toDelete.map((n) => joinP(t.target, n)), { permanent: true });
+      if (toDelete.length) {
+        await files.remove(toDelete.map((n) => joinP(t.target, n)), { permanent: !toTrash });
+        if (toTrash) warnings.push(TRASHED_NOTE);
+      }
     }
 
     step = 'uploading';
@@ -258,7 +262,7 @@ export async function deployPlesk({ files, progress = () => {} }, o) {
     let pruned = 0;
     if (stale.length) {
       progress(`Removing ${stale.length} stale file(s)…`);
-      const r = await files.remove(stale.map((f) => joinP(t.target, f)), { permanent: true });
+      const r = await files.remove(stale.map((f) => joinP(t.target, f)), { permanent: !toTrash });
       pruned = r.removed;
     }
 

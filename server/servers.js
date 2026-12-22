@@ -7,7 +7,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { configDir } from './store.js';
-import { VERSION } from './util.js';
+import { VERSION, readCapped } from './util.js';
 
 // The `k=` token is a light gate against random scrapers, not real secrecy: it ships in this file, so anyone who reads
 // the connector's own (public) source has it too. It only keeps the plain URL from being hit by bots that don't look.
@@ -98,7 +98,7 @@ export async function knownServerIps({ fetchFn = fetch, url = SERVERS_URL } = {}
   try {
     const res = await fetchFn(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: 'error', headers: { 'User-Agent': `kapaweb-connector/${VERSION}`, Accept: 'text/plain' } });
     if (res.ok) {
-      const ips = parseList((await res.text()).slice(0, 1_000_000));
+      const ips = parseList(await readCapped(res, 1_000_000));
       if (ips) {
         await writeCache(ips);
         return new Set(ips);

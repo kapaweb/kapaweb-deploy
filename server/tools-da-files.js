@@ -4,12 +4,13 @@
 //
 // Where it differs from Plesk: a zip is made in /tmp/kw-archives, never next to the files (a web root is public), and an older panel
 // (DirectAdmin 1.668) cannot make a zip at all, so there a FOLDER is downloaded file by file instead.
-import { basename, resolve } from 'node:path';
+import { basename, join as joinLocal } from 'node:path';
 import { lstat, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { platform } from 'node:os';
 import { archiveExt, fmChmod, fmCreateArchive, fmExtract, fmList, fmMkdir, fmUpload, isNotFound } from './fm.js';
-import { assertNotInternal, assertNotWebRootTarget, assertReadable, assertWritable, docrootInfo, isSecretFileName, isUnreadableName, join, normPath } from './paths.js';
+import { assertNotInternal, assertNotWebRootTarget, assertReadable, assertWritable, docrootInfo, isSecretFileName, isUnreadableName, isWholeDomain, join, normPath } from './paths.js';
 import { assertLocalFileAllowed, checkLocalTarget, checkedMode, createLocalTarget, realLocalSource } from './local-guard.js';
-import { looksSecret } from './deploy.js';
+import { isBackupArchive, looksSecret } from './deploy.js';
 import { UserError } from './util.js';
 
 export const ARCHIVE_DIR = '/tmp/kw-archives';
@@ -17,6 +18,14 @@ const MAX_TREE_FILES = 20000;
 const MB = (n) => `${Math.round((n / 1048576) * 10) / 10} MB`;
 const parentOf = (p) => p.slice(0, p.lastIndexOf('/')) || '/';
 const nameOf = (p) => p.slice(p.lastIndexOf('/') + 1);
+
+/**
+ * May a name from the panel's listing be used as the name of a file on this computer? It must be ONE path segment that stays inside the
+ * download folder. On Windows a colon is no part of a name either: "C:x.bat" leads to another drive, "a.txt:b" is a hidden stream.
+ */
+export function isPlainLocalName(name, windows = platform() === 'win32') {
+  return typeof name === 'string' && name !== '' && !/[\\/]/.test(name) && !/^\.+$/.test(name) && !(windows && name.includes(':'));
+}
 
 async function entryOf(da, path) {
   try {
@@ -46,6 +55,7 @@ export function daFileOps(h) {
       const p = join(folder, n);
       assertReadable(p);
       const info = docrootInfo(p);
+      if (isWholeDomain(p)) throw new UserError(`${p} is the whole folder of a domain, its web root and private files included: it holds configuration files with passwords. Zip the folders you need inside it.`);
       if (info && info.rel === '') throw new UserError(`${p} is a whole web root: it holds configuration files with passwords. Zip the folders you need inside it.`);
       return p;
     });
@@ -111,6 +121,7 @@ export function daFileOps(h) {
     assertWritable(target);
     assertNotInternal(target);
     assertNotWebRootTarget(target);
+    if (docrootInfo(target) && [name, basename(local)].some((n) => isBackupArchive(n))) throw new UserError(`${basename(local)} is a backup of a site or an account (or calls itself one), so it is not put into a web root: anyone could download it. Use a folder that is not public, for example /domains/<domain>/private, or give it another name if it really is a file for visitors.`);
     const perm = args.mode ? checkedMode(args.mode) : 420;
     const overwrite = optBool(args, 'overwrite', true);
     const da = await session.da();
@@ -155,13 +166,12 @@ export function daFileOps(h) {
     await mkdir(target, { recursive: true, mode: 0o700 });
     const { entries } = await fmList(da, path);
     for (const e of entries) {
-      // a name from the panel's listing is a single path segment, or it is left out (it must not lead outside the folder on this computer)
-      if (typeof e.name !== 'string' || !e.name || /[\\/]/.test(e.name) || /^\.+$/.test(e.name)) {
+      if (!isPlainLocalName(e.name)) {
         state.left_out.push(`${path}/${String(e.name)}`);
         continue;
       }
       const child = join(path, e.name);
-      const local = resolve(target, e.name);
+      const local = joinLocal(target, e.name); // (joined, not resolved: whatever the name is, it stays below the folder)
       if (e.type === 'link' || isUnreadableName(e.name) || e.name.startsWith('.')) {
         state.left_out.push(child);
         continue;

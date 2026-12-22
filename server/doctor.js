@@ -50,7 +50,8 @@ export async function doctor() {
   out.push('  - /permissions -> Recently denied -> press r, or leave auto mode with Shift+Tab, or');
   out.push('  - allow the routine write tools in YOUR ~/.claude/settings.json (this is printed, never written for you):');
   out.push('      { "permissions": { "allow": ["mcp__kapaweb__deploy", "mcp__kapaweb__write_file"] } }');
-  out.push('    (keep restore / rollback / delete / db_drop / cron_create OUT of it: they must keep asking you, and never use the wildcard mcp__kapaweb__*).');
+  out.push('    (keep restore / rollback / delete / trash_empty / db_import / db_drop / cron_create / files_extract / subdomain_delete OUT of it: they must keep asking you, and never use the wildcard mcp__kapaweb__*).');
+  out.push('    With deploy allowed, the AI can also replace a whole site without asking you (mode "replace"). A backup is made first; without one (backup "none") the old files go to the trash of the account, where they stay until it is emptied.');
   out.push('  More: playbook section 17 (https://kapaweb.gr/deploy-with-ai/playbook.md).');
   return out.join('\n');
 }

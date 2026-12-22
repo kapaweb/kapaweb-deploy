@@ -13,6 +13,14 @@ export const SERVER_NAME = 'kapaweb';
 /** Ids the set-up prompt on kapaweb.gr refers to: keep this list and the prompt in step. */
 export const CLIENT_IDS = ['claude-desktop', 'claude-code', 'codex', 'cursor', 'windsurf', 'vscode', 'gemini-cli', 'cline', 'zed', 'jetbrains', 'other'];
 
+/** Other names people and AIs use for one of them. */
+const ALIASES = { gemini: 'gemini-cli' };
+/** The id for what was typed (any case, or another name of the app); null when it is not one we know. */
+export function clientId(typed) {
+  const t = String(typed || '').trim().toLowerCase();
+  return CLIENT_IDS.find((id) => id === (ALIASES[t] || t)) || null;
+}
+
 /** A path for a TOML file: a literal string needs no escaping, unless the path contains a single quote. */
 export function tomlString(s) {
   if (!/['\u0000-\u001f\u007f]/.test(s)) return `'${s}'`;
@@ -150,7 +158,7 @@ export function printConfig(only, o = {}) {
   const run = `${shellWord(node, win)} ${shellWord(server, win)}`;
   const tail = ['', `You do not have to wait for the restart: until then your app's tool list does not show the connector's tools, but the same tools run from the command line. \`${run} --tools\` lists them and \`${run} --call <tool> name=value\` runs one.`];
   if (only) {
-    const hit = all.find((s) => s.id === only.toLowerCase());
+    const hit = all.find((s) => s.id === clientId(only));
     if (!hit) return [...head, `Unknown app "${only}". Known ids: ${CLIENT_IDS.join(', ')}.`].join('\n');
     return [...head, hit.text, ...tail].join('\n');
   }
