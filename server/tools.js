@@ -1157,7 +1157,7 @@ export function buildTools() {
   add({
     name: 'check_url',
     title: 'Request a URL of the account\'s own site',
-    description: 'Requests a URL on one of the account\'s domains, or on osotir.org, dsamoodle.de, t-support.gr or zebs.ch, and returns status, content type, redirect target and the first part of the body. Use it to verify a deploy (home page, a deeper page, a CSS file). Before DNS points to this server, pass resolve_ip = server_ip from account_info; the certificate is then not checked (and the result says so).',
+    description: 'Requests a URL on one of the account\'s domains, or on osotir.org, dsamoodle.de, t-support.gr or zebs.ch, and returns status, content type, redirect target and the first part of the body. Use it to verify a deploy (home page, a deeper page, a CSS file). Never for config files, .htaccess, .env, .git or backups: such requests get the address of the user banned by the firewall, so they are refused. Before DNS points to this server, pass resolve_ip = server_ip from account_info; the certificate is then not checked (and the result says so).',
     inputSchema: schema({ url: S('Full URL, e.g. https://example.gr/'), resolve_ip: S('Connect to this IP instead of using DNS.'), method: S('GET (default) or HEAD.', { enum: ['GET', 'HEAD'] }) }, ['url']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     async handler(args, ctx) {

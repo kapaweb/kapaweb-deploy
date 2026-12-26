@@ -39,10 +39,56 @@ export function isPublicAddress(addr) {
   return false;
 }
 
+const SENSITIVE_NAME = new RegExp([
+  String.raw`^\.(?!well-known$)[^.]`, // .env, .git, .htaccess, .ssh, .user.ini ...
+  String.raw`^\.\.$`,
+  String.raw`^(wp-)?config(uration)?([.\-_].*)?\.(php\d?|inc|ya?ml|ini|json|bak|old|txt)([.~].*)?$`,
+  String.raw`^(settings|database|db|local|credentials|secrets?|phpinfo|info|shell|cmd|c99|r57|wso|b374k|webshell)\.(php|inc|ya?ml|ini|json)([.~].*)?$`,
+  String.raw`\.(sql|bak|old|orig|save|swp|pem|key|log)(\.(gz|zip|bz2|xz))?$`,
+  String.raw`~$`,
+  String.raw`^(backups?|dump|db|database|site|www|public_html|htdocs)([.\-_].*)?\.(zip|tar|tgz|gz|rar|7z|bz2|xz)$`,
+  String.raw`^composer\.(json|lock)$|^server-(status|info)$`,
+  String.raw`^id_(rsa|ed25519|ecdsa|dsa)`,
+].join('|'), 'i');
+
+/**
+ * The part of a URL that looks like a search for secrets (config.php, .env, .git, backups), or null. The kapaweb firewall bans the address
+ * that asks for such paths, on all servers, and here that is the customer's own address (24-26/12/2026: a customer was shut out for two days).
+ */
+export function sensitivePart(u) {
+  let text = `${u.pathname}${u.search}`;
+  for (let i = 0; i < 3; i++) { // %2e%65nv and %252e are read as the server or a filter behind it may read them
+    const next = text.replace(/%([0-9a-f]{2})/gi, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+    if (next === text) break;
+    text = next;
+  }
+  const outside = /\/(vendor\/.*\.(php|json|lock|xml|ya?ml)|storage\/logs)(\/|$)/i.exec(text);
+  if (outside) return outside[1];
+  const own = u.hostname.replace(/^www\./, '').split('.')[0].toLowerCase();
+  return text.split(/[/\\?&=;#\0]+/).map((x) => x.trim()).find((x) => x && (SENSITIVE_NAME.test(x) || (own.length > 2 && x.toLowerCase().startsWith(own) && /\.(zip|tar|tgz|gz|rar|7z)$/i.test(x)))) || null;
+}
+
+let lastCheck = Promise.resolve();
+let lastSent = 0;
+const PAUSE_MS = 1000; // the firewall session, 26/12/2026: about one request a second is safe
+
+/** One request at a time, a second apart: several at once from the customer's computer look like a scan. Bad input is refused at once, without waiting. */
+export function checkUrl(o) {
+  const send = prepareCheck(o);
+  const run = lastCheck.then(async () => {
+    const wait = process.env.KAPAWEB_CONNECTOR_TEST === '1' ? 0 : lastSent + PAUSE_MS - Date.now();
+    if (wait > 0) await new Promise((ok) => setTimeout(ok, wait));
+    lastSent = Date.now();
+    return send();
+  });
+  lastCheck = run.catch(() => {});
+  return run;
+}
+
 /**
  * @param {{url:string, resolveIp?:string, method?:'GET'|'HEAD', timeoutMs?:number, allowedHosts:string[], snippetChars?:number}} o
  */
-export function checkUrl(o) {
+function prepareCheck(o) {
   const u = new URL(o.url);
   if (!['http:', 'https:'].includes(u.protocol)) throw new UserError('Only http:// and https:// URLs can be checked.');
   // an explicit port would turn this into a probe of the server's other services (panel, mail, ssh...)
@@ -57,11 +103,13 @@ export function checkUrl(o) {
     const literal = [o.resolveIp, isIP(host) ? host : null].find((a) => a && !isPublicAddress(a));
     if (literal) throw new UserError(`${literal} is a private or local network address, which the connector will not request.`);
   }
+  const secret = sensitivePart(u);
+  if (secret) throw new UserError(`The connector does not request "${secret}" over the web: the kapaweb firewall treats such paths (config files, .htaccess, .env, .git, backups) as an attack and would ban this computer's internet address from all kapaweb servers. Nothing was sent. Do not request it in another way either (curl, browser). To see whether the file exists or what it holds, use the file tools of the connector.`);
   const method = String(o.method || 'GET').toUpperCase();
   if (!['GET', 'HEAD'].includes(method)) throw new UserError('Only GET and HEAD requests can be sent (this tool only looks, it never changes anything).');
   const lib = u.protocol === 'https:' ? https : http;
-  const started = Date.now();
-  return new Promise((resolve, reject) => {
+  return () => new Promise((resolve, reject) => {
+    const started = Date.now();
     const options = {
       method,
       host,
